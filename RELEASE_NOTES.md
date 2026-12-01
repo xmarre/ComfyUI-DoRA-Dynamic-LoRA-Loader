@@ -1,3 +1,45 @@
+# DoRA Dynamic LoRA Loader v1.1.0
+
+This feature release consolidates the Auto-strength redesign, State Manager seed ownership and execution-cache fixes, and bounded report rendering. Existing workflows and persistent libraries remain supported, with the seed-output migration described below.
+
+## Auto-strength redistribution
+
+- Compare linear projection updates using fan-in-normalized output gain, rather than raw element RMS alone. Semantic projection roles and repeated-block depth profiles are evaluated separately.
+- Add **Auto-strength depth trend** (default 0.0) and **Auto-strength residual β** (default 0.50). The default preserves smooth learned depth profiles while correcting role-level imbalance and a fraction of layer-local deviations. A depth trend of 1 moves the profile toward the family reference; a residual of 1 fully corrects deviations from the local trend.
+- Normalize ordinary linear gains to unit geometric mean before ratio limits. Isolated outlier correction remains separate; bounds are applied afterward. This is a log-space normalization, not a guarantee of unchanged model output.
+- Improve projection grouping, linear diagnostics, bias-update reporting, persistence of the new controls and compatibility with runtime-bypass adapters. Auto-strength remains optional.
+
+Auto-strength-enabled workflows can generate different results from v1.0.47 at the same seed. Review the new controls and retune existing presets if necessary. Disabling Auto-strength continues to bypass redistribution.
+
+## State Manager and cache correctness
+
+- Remove saved preset seeds and random saved-prompt seed options. The independent **State Manager Seed** node owns its fixed or special random/increment/decrement input. Legacy preset seed fields are ignored and omitted when saved again; loading presets no longer overwrites seed widgets.
+- Remove seed-derived and queue-derived cache invalidation from the State Manager, allowing unchanged downstream work to remain cached.
+- Isolate each eligible DoRA loader's queued dependency to its selected adapter stack and globals. Prompt-only edits and changes to other existing loader slots can reuse ComfyUI's cached model and CLIP patchers instead of rebuilding and repatching them. No secondary model cache is introduced.
+- Preserve linked-input fallback, explicit literal overrides, deliberately empty stacks and missing-slot widget fallback. Replay of a materialized API prompt with a valid recorded source link refreshes the loader projection together with the current manager snapshot.
+- Strengthen adapter file change detection using resolved paths and filesystem metadata. This is not content hashing; metadata-preserving edits can evade detection on some filesystems.
+
+Cache reuse remains subject to ComfyUI's output-cache policy and the supported prompt-handler integration. Some semantically equivalent stored values can still invalidate a loader.
+
+## Frontend responsiveness and workflow restore
+
+- Paginate the Auto-strength report to one adapter at a time and 12 logical groups per expanded page. Preserve complete analysis data while bounding widget canvas height, caching layout and reducing text-measurement work.
+- Synchronize concrete queued seed values in both positional and named widget representations for saved workflows and image metadata, without changing the live random/increment/decrement control.
+- Recover older inconsistent seed snapshots when a concrete positional seed survives and named-widget restoration selected a sentinel. Preserve deliberately configured sentinel values and valid fixed seeds.
+
+## Upgrade notes
+
+- The State Manager's old `seed` output remains at its existing socket index and returns the neutral constant 0. **Replace any sampler connection using that output with the standalone State Manager Seed node or another seed source.** Existing standalone seed-node connections and widget positions are retained.
+- State Manager `state_control` retains its existing connected-save/load and runtime adapter/text semantics. The loader prefers valid control state over the legacy `dora_state` input.
+- Existing library data is not destructively rewritten during migration. The saved-seed fields are ignored at runtime and removed on future saves.
+- Update the custom node and restart ComfyUI. The first execution can rebuild the model chain as usual.
+
+## Validation
+
+The component changes passed their compatibility and frontend CI suites and were exercised together in the installed overlay sequence. Production CUDA traces on a Krea-2 workflow confirmed that a manual prompt edit with unchanged adapter configuration reused the same model and text-encoder patchers, without loader execution or recorded model-weight movement. Real-model DoRA numerical parity across every adapter format is not established by the tiny CPU plain-LoRA executor test; Auto-strength deliberately changes the redistribution policy.
+
+Included PRs: #74, #85, #86, #87, #88.
+
 # DoRA Dynamic LoRA Loader v1.0.47
 
 This release fixes State Manager character/preset selection persistence across a real ComfyUI restart. A saved non-default selection now restores as the same persistent character/preset before any State Manager interaction, so its reference set and managed prompt routing remain attached to the intended preset after startup.

@@ -635,7 +635,7 @@ The manager separates **saved state** from **runtime execution**:
 
 - execution outputs are source-only and acyclic
 - save/load/apply actions are explicit frontend graph edits
-- `state_control` links are editor/control-only and do not replace prompt text, seed values, or LoRA rows during execution
+- `state_control` links identify connected nodes for save/load and carry the selected runtime state to compatible text boxes and DoRA loaders; the standalone seed node owns its own seed
 - no prompt, LoRA stack, settings, or seed value is captured through runtime feedback inputs or wildcard feedback loops
 
 Use it to save:
@@ -643,8 +643,7 @@ Use it to save:
 - character / LoRA combinations across multiple separate DoRA loader nodes
 - per-loader DoRA settings such as auto-strength and compatibility toggles
 - multiple positive / negative prompt **templates** per character
-- arbitrary downstream node widget snapshots
-- seed state, including rgthree-style seed nodes
+- downstream non-seed node widget snapshots
 - one character image / thumbnail reference; the UI preview is CSS-scaled, while the `character_image` output loads the original uploaded image file
 
 ### Library-first UI
@@ -749,7 +748,7 @@ The UI has four graph-editing actions:
 - **Save selected** — captures state from selected graph nodes.
 - **Apply selected** — pushes the selected character/preset into selected graph nodes.
 
-Selecting a character tile or prompt preset only changes the manager selection. It does not mutate other nodes until **Load connected** or **Apply selected** is clicked.
+Selecting a character tile or prompt preset changes the manager selection without applying graph widget edits. Connected runtime consumers use the selected state when the workflow executes; **Load connected** and **Apply selected** explicitly update graph widgets.
 
 For older workflows that do not have `state_control` links, the frontend keeps a compatibility fallback that can inspect legacy runtime output links. Treat that as migration support, not the canonical wiring for new graphs.
 
@@ -760,10 +759,10 @@ The manager outputs:
 - `settings_json` — selected prompt preset settings as JSON text
 - `state_settings` — typed `DORA_STATE_SETTINGS` payload
 - `seed` — deprecated compatibility output (always `0`); use the independent **State Manager Seed** node or another explicit seed node
-- `state_control` — typed `STATE_MANAGER_CONTROL` payload used only by the frontend to discover connected nodes for Save connected / Load connected
+- `state_control` — typed `STATE_MANAGER_CONTROL` payload for connected save/load and runtime text/adapter selection
 - `character_image` — original uploaded character image as an `IMAGE` tensor
 
-Future or external nodes can consume `settings_json` and `state_settings`, but seed values are no longer managed or stored by State Manager. Use the standalone **State Manager Seed** node for fixed or random seeds. `state_control` is reserved for editor save/load association.
+Future or external nodes can consume `settings_json` and `state_settings`, but seed values are no longer managed or stored by State Manager. Use the standalone **State Manager Seed** node for fixed or random seeds. The seed node may remain connected for workflow compatibility; it does not read a preset seed.
 
 ### Pattern 2: frontend apply/capture
 
@@ -783,7 +782,7 @@ The settings snapshot stores non-seed widget values by node identity and class/t
 - `selected_lora_stack` — selected character's LoRA stack as a typed `DORA_LORA_STACK` payload
 - `state_settings` — typed `DORA_STATE_SETTINGS` payload for future compatible nodes
 - `seed` — deprecated compatibility output (always `0`); use the independent **State Manager Seed** node or another explicit seed node
-- `state_control` — typed `STATE_MANAGER_CONTROL` payload for editor/control-only save/load association
+- `state_control` — typed `STATE_MANAGER_CONTROL` payload for save/load association and compatible runtime consumers
 - `character_image` — original uploaded character image as an `IMAGE` tensor. The manager uploads the original image to ComfyUI's input folder and only scales it visually in the browser.
 
 ### Persistence and payload behavior
@@ -795,4 +794,10 @@ The manager state is stored in the workflow through hidden backend widgets:
 - `selected_character_id`
 - `selected_prompt_id`
 
-The `DORA_STATE` payload contains the selected character identity, selected prompt identity, saved LoRA rows, saved loader-global overrides, prompt templates, and prompt settings. The DoRA loader accepts this typed payload; invalid or missing `dora_state` data falls back to the loader's existing local row-widget parsing.
+The `DORA_STATE` payload contains the selected character identity, selected prompt identity, saved LoRA rows, saved loader-global overrides, prompt templates, and prompt settings. The DoRA loader prefers a valid `state_control` payload and uses `dora_state` as its compatibility fallback. If no valid state or matching loader slot is available, local widget rows and globals are used. A deliberately empty selected stack stays empty.
+
+### Loader execution-cache reuse
+
+For eligible queues, the backend freezes the selected library state once and projects the consumed loader slot into the queued loader input. Unchanged adapter configurations can reuse ComfyUI's cached MODEL/CLIP outputs after prompt-only edits without retaining a separate model cache. Adapter changes, upstream model changes and supported file metadata changes still participate in invalidation. The bridge preserves graph links when it cannot safely resolve the loader state at queue time, including linked slot selectors. Resubmitted materialized API prompts with valid source links refresh those projections from the current library; unmarked literal overrides remain literal.
+
+Cache reuse depends on ComfyUI's output cache retaining the result. Equivalent but differently stored settings and unrelated slot-name changes when the requested slot is missing may still invalidate the cache. Adapter-file detection uses canonical path and filesystem metadata, not content hashing.
