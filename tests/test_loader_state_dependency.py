@@ -783,3 +783,17 @@ def test_file_signature_follows_symlink_retarget(configured_nodes, tmp_path):
     path.unlink()
     path.symlink_to(target_b)
     assert _file_signature(nodes) != before
+
+
+def test_failing_loader_projection_keeps_links_and_still_materializes_text(configured_nodes, bridge):
+    nodes = configured_nodes
+    character = _character("managed text")
+    _replace_character(nodes, character)
+
+    def failing(inputs, manager_payloads):
+        raise ValueError("malformed loader input")
+
+    queued = _bridge(bridge, nodes, _queued_prompt(nodes, character), loader_state_inputs=failing)["prompt"]
+    assert queued[LOADER]["inputs"]["state_control"] == [MANAGER, 7]
+    assert queued[TEXT_BOX]["inputs"]["text"] == "managed text"
+    assert nodes.StateManager.VALIDATE_INPUTS(**queued[MANAGER]["inputs"]) is True

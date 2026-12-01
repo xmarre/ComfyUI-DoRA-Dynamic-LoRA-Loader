@@ -640,7 +640,7 @@ def materialize_state_manager_impact_prompts(
     # turned back into it on every submission, so a resubmitted prompt resolves
     # manager and loaders from one current snapshot.
     frozen_managers = set()
-    for loader_node in prompt.values():
+    for loader_id, loader_node in prompt.items():
         if str(loader_node.get("class_type", "")) not in _LOADER_CLASSES:
             continue
         loader_inputs = _inputs(loader_node)
@@ -666,10 +666,14 @@ def materialize_state_manager_impact_prompts(
                 break
         if not linked_managers:
             continue
-        replacements = loader_state_inputs(
-            literal_inputs,
-            {input_name: loader_sources[manager_id] for input_name, manager_id in linked_managers.items()},
-        )
+        try:
+            replacements = loader_state_inputs(
+                literal_inputs,
+                {input_name: loader_sources[manager_id] for input_name, manager_id in linked_managers.items()},
+            )
+        except Exception:
+            _LOG.exception("[State Manager] keeping State Manager links of DoRA loader=%s", loader_id)
+            continue
         if replacements is None:
             continue
         for input_name, replacement in replacements.items():

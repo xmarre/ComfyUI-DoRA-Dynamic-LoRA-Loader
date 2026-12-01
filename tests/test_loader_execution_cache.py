@@ -198,7 +198,15 @@ def _save(h, character):
     store.replace([character], store.revision())
 
 
-def _run(h, executor, character):
+# Wirings whose State stack drives the loader both with State Manager links
+# treated as runtime inputs and with state_control as an editor-only link.
+WIRINGS = {
+    "both-links": {"state_control": [MANAGER, 7], "dora_state": [MANAGER, 0]},
+    "state-link": {"dora_state": [MANAGER, 0]},
+}
+
+
+def _run(h, executor, character, wiring):
     prompt = {
         "prompt": {
             SOURCE: {"class_type": "TinySource", "inputs": {"name": "tiny"}},
@@ -217,7 +225,7 @@ def _run(h, executor, character):
             },
             LOADER: {
                 "class_type": "DoRA Power LoRA Loader",
-                "inputs": {"model": [SOURCE, 0], "clip": [SOURCE, 1], "state_control": [MANAGER, 7], "state_slot": "default"},
+                "inputs": dict({"model": [SOURCE, 0], "clip": [SOURCE, 1], "state_slot": "default"}, **WIRINGS[wiring]),
             },
             RECORDER: {
                 "class_type": "Recorder",
@@ -254,8 +262,9 @@ def _executor(h, cache_type):
     )
 
 
+@pytest.mark.parametrize("wiring", WIRINGS)
 @pytest.mark.parametrize("cache_type", ["CLASSIC", "LRU"])
-def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, cache_type):
+def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, cache_type, wiring):
     h = harness
     executor = _executor(h, cache_type)
     base_model, base_clip = _tiny_model_and_clip()
@@ -264,7 +273,7 @@ def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, 
 
     config_a = _character([_row("a.safetensors", 0.8, 0.5)], "a portrait")
     _save(h, config_a)
-    first = _run(h, executor, config_a)
+    first = _run(h, executor, config_a, wiring)
     assert len(h.loads) == 1
     assert torch.allclose(first["model_weight"], _expected(h, base_unet, [("a.safetensors", 0.8, 0.5)]), atol=1e-5)
     assert torch.allclose(first["clip_weight"], _expected(h, base_text, [("a.safetensors", 0.8, 0.5)], clip=True), atol=1e-5)
@@ -272,7 +281,7 @@ def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, 
     edited = copy.deepcopy(config_a)
     edited["prompts"][0]["text_boxes"][0]["text"] = "a portrait, golden hour"
     _save(h, edited)
-    second = _run(h, executor, edited)
+    second = _run(h, executor, edited, wiring)
     assert second["text"] == "a portrait, golden hour"
     assert len(h.loads) == 1
     assert second["model"]() is first["model"]()
@@ -282,7 +291,7 @@ def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, 
     config_b = copy.deepcopy(edited)
     config_b["loader_stacks"][0]["loras"] = [_row("b.safetensors", 1.2, 0.0)]
     _save(h, config_b)
-    third = _run(h, executor, config_b)
+    third = _run(h, executor, config_b, wiring)
     assert len(h.loads) == 2
     assert third["model"]() is not first["model"]()
     assert torch.allclose(third["model_weight"], _expected(h, base_unet, [("b.safetensors", 1.2, 0.0)]), atol=1e-5)
@@ -291,7 +300,7 @@ def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, 
     back_to_a = copy.deepcopy(config_a)
     back_to_a["prompts"][0]["text_boxes"][0]["text"] = "a portrait, at night"
     _save(h, back_to_a)
-    fourth = _run(h, executor, back_to_a)
+    fourth = _run(h, executor, back_to_a, wiring)
     assert torch.equal(fourth["model_weight"], first["model_weight"])
     assert torch.equal(fourth["clip_weight"], first["clip_weight"])
     if cache_type == "LRU":
@@ -302,17 +311,18 @@ def test_prompt_edit_reuses_cached_loader_and_adapter_changes_rerun_it(harness, 
         assert len(h.loads) == 3
 
 
-def test_replaced_loader_outputs_are_released_with_comfy_cache(harness):
+@pytest.mark.parametrize("wiring", WIRINGS)
+def test_replaced_loader_outputs_are_released_with_comfy_cache(harness, wiring):
     h = harness
     executor = _executor(h, "CLASSIC")
     config_a = _character([_row("a.safetensors", 0.8, 0.5)])
     _save(h, config_a)
-    first = _run(h, executor, config_a)
+    first = _run(h, executor, config_a, wiring)
 
     config_b = copy.deepcopy(config_a)
     config_b["loader_stacks"][0]["loras"] = [_row("b.safetensors", 0.4, 0.4)]
     _save(h, config_b)
-    _run(h, executor, config_b)
+    _run(h, executor, config_b, wiring)
     gc.collect()
     # Nothing outside ComfyUI's own output cache keeps the evicted A patchers alive.
     assert first["model"]() is None
