@@ -3,6 +3,7 @@ import copy
 import importlib
 import inspect
 import json
+import pathlib
 import sys
 import uuid
 
@@ -97,9 +98,13 @@ def configured_nodes(dora_modules, tmp_path, monkeypatch):
 @pytest.fixture
 def comfy_signature(dora_modules, monkeypatch):
     """ComfyUI's own execution-cache signature for one node of a queued prompt."""
-    # Other tests may leave a stub "nodes" module behind; use ComfyUI's real one.
-    if not hasattr(sys.modules.get("nodes"), "NODE_CLASS_MAPPINGS"):
+    # Other tests put this repository's own nodes.py on sys.path or leave a stub
+    # "nodes" module behind; import ComfyUI's nodes.py from the checkout in use.
+    comfy_root = pathlib.Path(importlib.import_module("comfy").__path__[0]).resolve().parent
+    loaded = sys.modules.get("nodes")
+    if pathlib.Path(getattr(loaded, "__file__", None) or "").resolve() != comfy_root / "nodes.py":
         monkeypatch.delitem(sys.modules, "nodes", raising=False)
+        monkeypatch.syspath_prepend(str(comfy_root))
     comfy_nodes = importlib.import_module("nodes")
     caching = pytest.importorskip("comfy_execution.caching")
     graph = pytest.importorskip("comfy_execution.graph")
