@@ -71,7 +71,8 @@ This node includes optional **auto-strength** redistribution for loaded LoRAs / 
 When enabled, the loader:
 
 - measures a comparable per-base update magnitude
-- computes a per-base target relative to the mean of similar mapped destinations
+- groups repeated transformer projections by mapped destination role, exact tensor shape, and slice identity
+- detects isolated per-base magnitude anomalies against comparable logical sources
 - converts those absolute targets into **redistribution ratios**
 - bakes only that **ratio** into the LoRA tensors before loading
 
@@ -92,13 +93,75 @@ then enabling auto-strength is a true no-op.
 
 ### Current auto-strength behavior
 
-- compares mapped bases using a normalized magnitude score
+- scores ordinary LoRA with `RMS(ΔW)` after LoRA alpha/rank scaling
+- scores DoRA with the RMS of its actual post-normalization weight update
+- for linear destinations, converts that RMS into the update's output gain for unit-RMS input, `RMS(ΔW) * sqrt(fan_in)`, so projections with different input widths are compared on one scale; the linear score describes the weight patch only, and a separate `.diff_b` bias patch is reported as `bias_update_rms` (it is the score only for bias-only bases)
+- separates model and CLIP and keeps tensor families isolated
+- infers repeated-block projection roles structurally from mapped destination paths; there is no MiniMax-H3 role table
+- derives linear cohort shape from the adapter's logical update matrix when possible, so packed/quantized checkpoint storage does not split an otherwise identical role
+- uses one broad **family reference** across eligible linear logical sources, defined as the scalar that makes the unclamped ordinary gains (below) multiply to exactly 1 for the configured β and depth trend
+- excludes linear weight patches that ComfyUI would reject on a dense floating-point destination, so they never shift the references used for other layers: `.set_weight` / `.diff` need the exact destination shape, factorized LoRA updates need an equal element count
+- for ordered repeated-block roles, builds a robust **local depth reference** with a centered 7-member moving log-median
+- builds each member's **depth baseline** as `role_trend_center^(1-τ) * local_depth_reference^τ`, where `role_trend_center` is the geometric mean of the role's local depth references and τ is **Auto-strength depth trend**
+- applies `family_reference / depth_baseline` as the depth gain and corrects a configurable fraction of each member's residual against its local trend: `final_gain = depth_gain * (local_depth_reference / layer_score)^β`
+- exposes **Auto-strength depth trend** τ and **Auto-strength residual β** in the node and State Manager, both clamped to `0…1`; defaults are τ = `0.0` and β = `0.50`
+- `τ = 0` keeps the adapter's smooth depth profile: only the role level and per-layer deviations from the local trend are corrected; `τ = 1` moves every local trend to the family reference, so a coherently weak depth region receives large boosts and a strong one is cut
+- `β = 0` leaves per-layer deviations from the local trend alone; `β = 1` removes them fully; intermediate values are geometric/log-space blends rather than linear ratio interpolation
+- uses one role-wide geometric-mean gain only as a fallback when a reliable depth profile cannot be inferred
+- isolated statistical outliers are promoted to residual exponent `1.0` regardless of β, preserving the conservative full correction already used for a single clearly broken member; that extra correction is deliberately excluded from the family normalization, so fixing one member does not shift the others
+- multiple anomaly candidates suppress only the isolated-member correction; they do not suppress coherent depth redistribution
+- requires at least five ordered logical sources for depth profiling and at least five for isolated-outlier inference
+- leaves unclassifiable linear destinations at their normal global strength
+- preserves absolute-RMS, arithmetic-mean redistribution for non-linear families such as convolution cohorts
 - keeps Flux / Flux2 compat-broadcasted logical sources from being over-counted during measurement
 - preserves the normal outer patch strength during final application
-- is intended to redistribute relative base strength, not replace the row's overall weight
 - `auto` resolves to CPU-safe analysis
 - `gpu` is the explicit accelerator path
 - default node UI state is `gpu`
+
+The linear policy deliberately sits between the two previous extremes. The original
+implementation compared every individual layer directly with one broad family mean,
+which could produce useful 4–5× boosts but also reacted to every layer independently.
+The first role-aware redesign protected depth structure too aggressively and could
+collapse Auto-strength to a near no-op.
+
+The current policy estimates a robust local trend inside each semantic role and
+separates two decisions. The depth trend τ decides how much of that smooth trend is
+flattened toward the family reference; β decides how much of each layer's deviation
+from the trend is corrected. τ=1 with β=1 is the direct per-layer correction against
+one family level.
+
+The default τ=0 keeps depth profiles. Adapters trained on deep repeated-block models
+commonly concentrate their update in particular depth ranges (for example a smooth
+growth toward the last blocks that is shared by every projection role). Such a
+profile reflects where the adapter learned, not a defect, and flattening it cuts the
+layers that carry the adapter's content while boosting layers where little was
+learned. Raise τ only for adapters whose depth imbalance is known to be unwanted.
+
+Two properties keep linear redistribution from reshaping a balanced adapter:
+
+- **Input-width neutrality.** For a fixed effect on a projection's output, the element
+  RMS of `ΔW` scales with `1/sqrt(fan_in)`. Comparing raw element RMS across roles
+  therefore treats wide-input projections (for example an MLP down-projection with a
+  2.7× wider input than the attention projections) as systematically weak and
+  narrow-input projections (for example AdaLN modulation projections) as
+  systematically strong, independent of how the adapter was trained. The output-gain
+  score removes that bias. Within one role every member has the same shape, so depth
+  redistribution inside a role is unchanged by it.
+- **Log-space gain neutrality.** For every β and τ, the unclamped ordinary per-layer gains
+  `family_reference / depth_baseline * (local_reference / score)^β` have a geometric
+  mean of exactly 1 across the family, so the redistribution is centred on the row's
+  own strength instead of drifting with the spread of scores (an arithmetic-mean
+  reference pushes the mean gain above 1). This is a property of the gains in log
+  space only: it does not guarantee an unchanged arithmetic mean gain or an
+  unchanged model output, isolated-outlier correction sits outside it, and the
+  ratio floor/ceiling clip gains afterwards without renormalizing the rest.
+
+Ordinary LoRA scoring remains independent of destination weight numeric values; the
+output-gain conversion uses only the update's shape.
+A base-relative score such as `RMS(ΔW) / RMS(W0)` would make the same LoRA
+redistribute differently across base checkpoints. DoRA remains the exception because
+its update is defined by normalization against the live effective destination weight.
 
 ### Performance note
 
@@ -572,7 +635,7 @@ The manager separates **saved state** from **runtime execution**:
 
 - execution outputs are source-only and acyclic
 - save/load/apply actions are explicit frontend graph edits
-- `state_control` links are editor/control-only and do not replace prompt text, seed values, or LoRA rows during execution
+- `state_control` links identify connected nodes for save/load and carry the selected runtime state to compatible text boxes and DoRA loaders; the standalone seed node owns its own seed
 - no prompt, LoRA stack, settings, or seed value is captured through runtime feedback inputs or wildcard feedback loops
 
 Use it to save:
@@ -580,8 +643,7 @@ Use it to save:
 - character / LoRA combinations across multiple separate DoRA loader nodes
 - per-loader DoRA settings such as auto-strength and compatibility toggles
 - multiple positive / negative prompt **templates** per character
-- arbitrary downstream node widget snapshots
-- seed state, including rgthree-style seed nodes
+- downstream non-seed node widget snapshots
 - one character image / thumbnail reference; the UI preview is CSS-scaled, while the `character_image` output loads the original uploaded image file
 
 ### Library-first UI
@@ -593,7 +655,7 @@ The State Manager opens with the saved-state library as its largest pane:
 - Search matches character names, preset names, `fileimage_prefix` values, and saved LoRA filenames.
 - The result count updates while typing, and the search is applied in place without dirtying the workflow.
 - Library scroll position and search text survive selection changes.
-- Preset, character, LoRA, settings/seed, and queue editing live in tabs in the detail pane.
+- Preset, character, LoRA, settings, and queue editing live in tabs in the detail pane.
 - Resizing the node gives the library the additional space; the collection has no fixed-height cap.
 
 The storage redesign keeps node class names, widget order, selection widgets, outputs, connected save/load behavior, and the legacy **DoRA State Manager** alias. Existing schema-v3 embedded libraries are imported into persistent storage on first load. Migration is fingerprinted and idempotent, preserves valid collision-free UUIDs, remaps unsafe/colliding IDs, and never overwrites an unrelated local preset.
@@ -686,7 +748,7 @@ The UI has four graph-editing actions:
 - **Save selected** — captures state from selected graph nodes.
 - **Apply selected** — pushes the selected character/preset into selected graph nodes.
 
-Selecting a character tile or prompt preset only changes the manager selection. It does not mutate other nodes until **Load connected** or **Apply selected** is clicked.
+Selecting a character tile or prompt preset changes the manager selection without applying graph widget edits. Connected runtime consumers use the selected state when the workflow executes; **Load connected** and **Apply selected** explicitly update graph widgets.
 
 For older workflows that do not have `state_control` links, the frontend keeps a compatibility fallback that can inspect legacy runtime output links. Treat that as migration support, not the canonical wiring for new graphs.
 
@@ -696,21 +758,20 @@ The manager outputs:
 
 - `settings_json` — selected prompt preset settings as JSON text
 - `state_settings` — typed `DORA_STATE_SETTINGS` payload
-- `seed` — integer seed extracted from saved settings / rgthree seed snapshots
-- `state_control` — typed `STATE_MANAGER_CONTROL` payload used only by the frontend to discover connected nodes for Save connected / Load connected
+- `seed` — deprecated compatibility output (always `0`); use the independent **State Manager Seed** node or another explicit seed node
+- `state_control` — typed `STATE_MANAGER_CONTROL` payload for connected save/load and runtime text/adapter selection
 - `character_image` — original uploaded character image as an `IMAGE` tensor
 
-Future or external nodes can add optional inputs for `settings_json`, `state_settings`, or `seed` to consume saved state deterministically during execution. `state_control` is reserved for editor save/load association.
+Future or external nodes can consume `settings_json` and `state_settings`, but seed values are no longer managed or stored by State Manager. Use the standalone **State Manager Seed** node for fixed or random seeds. The seed node may remain connected for workflow compatibility; it does not read a preset seed.
 
 ### Pattern 2: frontend apply/capture
 
 For existing nodes that do not have settings inputs, use the UI actions:
 
 - save selected/connected AutoGuidance or Scale-Locked Guidance nodes into the prompt preset
-- save selected/connected rgthree seed nodes into the prompt preset
 - load/apply the preset back into those graph nodes later
 
-The settings snapshot stores widget values by node identity and class/title fallback. This is intended for controlled workflows where the same downstream nodes remain in the graph.
+The settings snapshot stores non-seed widget values by node identity and class/title fallback. Legacy preset `seed`, `noise_seed`, `rgthree_seed`, and per-node seed widgets are ignored and omitted on future saves. Standalone seed nodes retain their own values. This is intended for controlled workflows where the same downstream nodes remain in the graph.
 
 ### Outputs
 
@@ -720,8 +781,8 @@ The settings snapshot stores widget values by node identity and class/title fall
 - `settings_json` — selected prompt preset settings serialized as JSON
 - `selected_lora_stack` — selected character's LoRA stack as a typed `DORA_LORA_STACK` payload
 - `state_settings` — typed `DORA_STATE_SETTINGS` payload for future compatible nodes
-- `seed` — integer seed extracted from saved settings / rgthree seed snapshots
-- `state_control` — typed `STATE_MANAGER_CONTROL` payload for editor/control-only save/load association
+- `seed` — deprecated compatibility output (always `0`); use the independent **State Manager Seed** node or another explicit seed node
+- `state_control` — typed `STATE_MANAGER_CONTROL` payload for save/load association and compatible runtime consumers
 - `character_image` — original uploaded character image as an `IMAGE` tensor. The manager uploads the original image to ComfyUI's input folder and only scales it visually in the browser.
 
 ### Persistence and payload behavior
@@ -733,4 +794,10 @@ The manager state is stored in the workflow through hidden backend widgets:
 - `selected_character_id`
 - `selected_prompt_id`
 
-The `DORA_STATE` payload contains the selected character identity, selected prompt identity, saved LoRA rows, saved loader-global overrides, prompt templates, and prompt settings. The DoRA loader accepts this typed payload; invalid or missing `dora_state` data falls back to the loader's existing local row-widget parsing.
+The `DORA_STATE` payload contains the selected character identity, selected prompt identity, saved LoRA rows, saved loader-global overrides, prompt templates, and prompt settings. The DoRA loader prefers a valid `state_control` payload and uses `dora_state` as its compatibility fallback. If no valid state or matching loader slot is available, local widget rows and globals are used. A deliberately empty selected stack stays empty.
+
+### Loader execution-cache reuse
+
+For eligible queues, the backend freezes the selected library state once and projects the consumed loader slot into the queued loader input. Unchanged adapter configurations can reuse ComfyUI's cached MODEL/CLIP outputs after prompt-only edits without retaining a separate model cache. Adapter changes, upstream model changes and supported file metadata changes still participate in invalidation. The bridge preserves graph links when it cannot safely resolve the loader state at queue time, including linked slot selectors. Resubmitted materialized API prompts with valid source links refresh those projections from the current library; unmarked literal overrides remain literal.
+
+Cache reuse depends on ComfyUI's output cache retaining the result. Equivalent but differently stored settings and unrelated slot-name changes when the requested slot is missing may still invalidate the cache. Adapter-file detection uses canonical path and filesystem metadata, not content hashing.
