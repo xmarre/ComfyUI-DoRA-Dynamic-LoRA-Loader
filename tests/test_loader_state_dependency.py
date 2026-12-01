@@ -172,7 +172,7 @@ def _bridge(bridge, nodes, payload, **overrides):
         "resolve_snapshot": nodes._resolve_dora_state_payload_snapshot,
         "library_user_from_ui_state": nodes._queued_library_user_from_ui_state,
         "text_for_box": nodes._state_payload_text_for_box,
-        "loader_state_for_payload": nodes._loader_state_payload,
+        "loader_state_inputs": nodes._queued_loader_state_inputs,
     }
     kwargs.update(overrides)
     bridge.materialize_state_manager_impact_prompts(payload, **kwargs)
@@ -483,5 +483,5 @@ def test_bridge_without_loader_state_callback_keeps_loader_link(configured_nodes
     nodes = configured_nodes
     character = _character()
     _replace_character(nodes, character)
-    queued = _bridge(bridge, nodes, _queued_prompt(nodes, character), loader_state_for_payload=None)["prompt"]
+    queued = _bridge(bridge, nodes, _queued_prompt(nodes, character), loader_state_inputs=None)["prompt"]
     assert queued[LOADER]["inputs"]["state_control"] == [MANAGER, 7]

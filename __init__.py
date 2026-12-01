@@ -9,7 +9,7 @@ from .nodes import (
     _state_manager_default_state,
     _resolve_dora_state_payload,
     _resolve_dora_state_payload_snapshot,
-    _loader_state_payload,
+    _queued_loader_state_inputs,
     _queued_library_user_from_ui_state,
     _state_payload_text_for_box,
 )
@@ -60,7 +60,7 @@ try:
         resolve_snapshot=_resolve_dora_state_payload_snapshot,
         library_user_from_ui_state=_queued_library_user_from_ui_state,
         text_for_box=_state_payload_text_for_box,
-        loader_state_for_payload=_loader_state_payload,
+        loader_state_inputs=_queued_loader_state_inputs,
     )
 except Exception:
     logging.getLogger(__name__).exception(
