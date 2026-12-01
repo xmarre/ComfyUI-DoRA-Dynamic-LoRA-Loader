@@ -3,8 +3,10 @@ import copy
 import importlib
 import inspect
 import json
+import os
 import pathlib
 import sys
+import time
 import uuid
 
 import pytest
@@ -14,6 +16,7 @@ LOADER = "102"
 MANAGER = "249"
 TEXT_BOX = "250"
 MODEL_SOURCE = "10"
+SOURCE_KEY = "__dsm_loader_state_source_v1"
 
 
 class _ModelSource:
@@ -219,60 +222,153 @@ def test_unchanged_repeated_queues_keep_loader_signature(configured_nodes, bridg
     assert len(keys) == 1
 
 
-def _stack_variant(rows=None, loader_globals=None):
+def _effective(nodes, runtime, monkeypatch, queued):
+    """What the loader does with the State Manager's actual runtime outputs.
+
+    Bridged loader inputs name the manager output they replaced; substitute that
+    output so the comparison uses the loader's own input precedence.
+    """
+    outputs = nodes.StateManager().resolve_state(**queued[MANAGER]["inputs"])
+    kwargs = {}
+    for name, value in queued[LOADER]["inputs"].items():
+        if name in {"model", "clip"}:
+            continue
+        source = value.get(SOURCE_KEY) if isinstance(value, dict) else None
+        if source is not None:
+            value = outputs[source["output"]]
+        elif isinstance(value, list):
+            value = outputs[value[1]]
+        kwargs[name] = value
+    return _run_loader_and_record(nodes, runtime, monkeypatch, kwargs)
+
+
+WIRINGS = {
+    "control-link": {},
+    "state-link": {"state_control": None, "dora_state": [MANAGER, 0]},
+    "both-links": {"dora_state": [MANAGER, 0]},
+    "control-link-and-state-literal": {
+        "dora_state": {"kind": "dora_state_manager_state", "loader_stacks": [{"slot": "default", "loras": [_row("detail.safetensors", 0.2)]}]},
+    },
+    "frontend-override-and-state-link": {
+        "dora_state": [MANAGER, 0],
+        "state_control": {
+            "version": 2,
+            "kind": "state_manager_control",
+            "loader_override": True,
+            "state": {"kind": "dora_state_manager_state", "loader_stacks": [{"slot": "default", "loras": [_row("style.safetensors", 0.3)]}]},
+        },
+    },
+}
+
+
+def _set_default_rows(rows):
     def apply(character):
-        stack = character["loader_stacks"][0]
-        if rows is not None:
-            stack["loras"] = rows
-        if loader_globals is not None:
-            stack["loader_globals"] = loader_globals
+        character["loader_stacks"][0]["loras"] = rows
     return apply
 
 
-@pytest.mark.parametrize(
-    "mutate",
-    [
-        pytest.param(_stack_variant(rows=[_row("character.safetensors", 0.9, 0.6)]), id="model-strength"),
-        pytest.param(_stack_variant(rows=[_row("character.safetensors", 0.8, 0.0)]), id="clip-strength"),
-        pytest.param(_stack_variant(rows=[_row("character.safetensors", 0.0, 0.0)]), id="zero-strength"),
-        pytest.param(_stack_variant(rows=[_row("character.safetensors", 0.8, 0.6, enabled=False)]), id="disabled"),
-        pytest.param(_stack_variant(rows=[]), id="removed"),
-        pytest.param(_stack_variant(rows=[_row("style.safetensors", 0.8, 0.6)]), id="replaced"),
-        pytest.param(
-            _stack_variant(rows=[_row("character.safetensors", 0.8, 0.6), _row("character.safetensors", 0.8, 0.6)]),
-            id="duplicated",
-        ),
-        pytest.param(_stack_variant(loader_globals={"auto_strength_enabled": False}), id="auto-strength-off"),
-        pytest.param(
-            _stack_variant(loader_globals={"auto_strength_enabled": True, "auto_strength_ratio_ceiling": 1.5}),
-            id="auto-strength-ceiling",
-        ),
-        pytest.param(_stack_variant(loader_globals={"auto_strength_enabled": True, "stack_enabled": False}), id="stack-off"),
-    ],
-)
-def test_effective_loader_changes_change_loader_signature(configured_nodes, bridge, comfy_signature, mutate):
+def _set_default_globals(loader_globals):
+    def apply(character):
+        character["loader_stacks"][0]["loader_globals"] = loader_globals
+    return apply
+
+
+def _edit_text(character):
+    character["prompts"][0]["text_boxes"][0]["text"] = "a different prompt"
+
+
+def _edit_other_slot(character):
+    character["loader_stacks"][1]["loras"] = [_row("style.safetensors", 0.9)]
+
+
+def _relabel(character):
+    character["loader_stacks"][0]["label"] = "Renamed label"
+
+
+LIBRARY_MUTATIONS = {
+    "prompt-text": _edit_text,
+    "other-slot": _edit_other_slot,
+    "label": _relabel,
+    "model-strength": _set_default_rows([_row("character.safetensors", 0.9, 0.6)]),
+    "clip-strength": _set_default_rows([_row("character.safetensors", 0.8, 0.0)]),
+    "zero-strength": _set_default_rows([_row("character.safetensors", 0.0, 0.0)]),
+    "disabled": _set_default_rows([_row("character.safetensors", 0.8, 0.6, enabled=False)]),
+    "emptied": _set_default_rows([]),
+    "replaced": _set_default_rows([_row("style.safetensors", 0.8, 0.6)]),
+    "duplicated": _set_default_rows([_row("character.safetensors", 0.8, 0.6), _row("character.safetensors", 0.8, 0.6)]),
+    "reordered": _set_default_rows([_row("style.safetensors", 0.5), _row("character.safetensors", 0.8, 0.6)]),
+    "auto-strength-off": _set_default_globals({"auto_strength_enabled": False}),
+    "auto-strength-ceiling": _set_default_globals({"auto_strength_enabled": True, "auto_strength_ratio_ceiling": 2.0}),
+    "stack-off": _set_default_globals({"auto_strength_enabled": True, "stack_enabled": False}),
+}
+
+
+def _base_character():
+    return _character(extra_stacks=[{"slot": "detail", "label": "Detail", "loras": [_row("detail.safetensors", 0.3)], "loader_globals": {}}])
+
+
+@pytest.mark.parametrize("mutation", LIBRARY_MUTATIONS)
+@pytest.mark.parametrize("wiring", WIRINGS)
+def test_library_changes_change_loader_signature_exactly_when_loader_behavior_changes(
+    configured_nodes, dora_modules, bridge, comfy_signature, monkeypatch, wiring, mutation,
+):
     nodes = configured_nodes
-    character = _character()
+    _, runtime = dora_modules
+    loader_inputs = dict(WIRINGS[wiring], lora_1={"on": True, "lora": "character.safetensors", "strength": 0.4, "strengthTwo": 0.4})
+    character = _base_character()
     _replace_character(nodes, character)
-    before = comfy_signature(_queue(bridge, nodes, character), LOADER)
+    before = _queue(bridge, nodes, character, loader_inputs=loader_inputs)
 
     changed = copy.deepcopy(character)
-    mutate(changed)
+    LIBRARY_MUTATIONS[mutation](changed)
     _replace_character(nodes, changed)
-    after = comfy_signature(_queue(bridge, nodes, changed), LOADER)
-    assert before != after
+    after = _queue(bridge, nodes, changed, loader_inputs=loader_inputs)
+
+    behavior_changed = _effective(nodes, runtime, monkeypatch, before) != _effective(nodes, runtime, monkeypatch, after)
+    signature_changed = comfy_signature(before, LOADER) != comfy_signature(after, LOADER)
+    assert signature_changed == behavior_changed
+    if mutation in {"prompt-text", "other-slot", "label"}:
+        assert not signature_changed
+    if wiring == "state-link" and mutation not in {"prompt-text", "other-slot", "label"}:
+        assert behavior_changed
 
 
-def test_reordering_adapters_changes_loader_signature(configured_nodes, bridge, comfy_signature):
+@pytest.mark.parametrize("wiring", WIRINGS)
+def test_local_loader_changes_still_change_loader_signature(
+    configured_nodes, dora_modules, bridge, comfy_signature, monkeypatch, wiring,
+):
     nodes = configured_nodes
-    first, second = _row("character.safetensors", 0.8), _row("style.safetensors", 0.5)
-    character = _character(rows=[first, second])
+    _, runtime = dora_modules
+    character = _base_character()
     _replace_character(nodes, character)
-    before = comfy_signature(_queue(bridge, nodes, character), LOADER)
+    rows = {"on": True, "lora": "character.safetensors", "strength": 0.4, "strengthTwo": 0.4}
+    before = _queue(bridge, nodes, character, loader_inputs=dict(WIRINGS[wiring], lora_1=rows))
+    after = _queue(bridge, nodes, character, loader_inputs=dict(WIRINGS[wiring], lora_1=dict(rows, strength=0.7)))
+    if _effective(nodes, runtime, monkeypatch, before) != _effective(nodes, runtime, monkeypatch, after):
+        assert comfy_signature(before, LOADER) != comfy_signature(after, LOADER)
 
-    character["loader_stacks"][0]["loras"] = [second, first]
+
+@pytest.mark.parametrize("wiring", WIRINGS)
+def test_prompt_wildcard_selection_keeps_loader_signature(
+    configured_nodes, dora_modules, bridge, comfy_signature, monkeypatch, wiring,
+):
+    nodes = configured_nodes
+    _, runtime = dora_modules
+    character = _base_character()
+    second_prompt = copy.deepcopy(character["prompts"][0])
+    second_prompt["id"] = str(uuid.uuid4())
+    second_prompt["text_boxes"][0]["text"] = "another prompt of the same character"
+    character["prompts"].append(second_prompt)
     _replace_character(nodes, character)
-    assert comfy_signature(_queue(bridge, nodes, character), LOADER) != before
+
+    first = _queue(bridge, nodes, character, loader_inputs=WIRINGS[wiring])
+    picked = _queued_prompt(nodes, character, loader_inputs=WIRINGS[wiring])
+    picked["prompt"][MANAGER]["inputs"]["selected_prompt_id"] = second_prompt["id"]
+    picked = _bridge(bridge, nodes, picked)["prompt"]
+
+    assert picked[TEXT_BOX]["inputs"]["text"] == "another prompt of the same character"
+    assert _effective(nodes, runtime, monkeypatch, first) == _effective(nodes, runtime, monkeypatch, picked)
+    assert comfy_signature(first, LOADER) == comfy_signature(picked, LOADER)
 
 
 def test_replacing_adapter_file_under_same_name_changes_loader_signature(
@@ -281,7 +377,7 @@ def test_replacing_adapter_file_under_same_name_changes_loader_signature(
     nodes = configured_nodes
     character = _character()
     _replace_character(nodes, character)
-    wiring = {"state_control": None, "dora_state": [MANAGER, 0]}
+    wiring = WIRINGS["state-link"]
     before = comfy_signature(_queue(bridge, nodes, character, loader_inputs=wiring), LOADER)
 
     path = nodes.folder_paths.get_full_path("loras", "character.safetensors")
@@ -302,57 +398,65 @@ def test_upstream_model_change_still_invalidates_loader(configured_nodes, bridge
 
 def test_alternating_configurations_reuse_their_own_signatures(configured_nodes, bridge, comfy_signature):
     nodes = configured_nodes
+    wiring = WIRINGS["state-link"]
     config_a = _character("prompt a", rows=[_row("character.safetensors", 0.8)])
     _replace_character(nodes, config_a)
-    key_a = comfy_signature(_queue(bridge, nodes, config_a), LOADER)
+    key_a = comfy_signature(_queue(bridge, nodes, config_a, loader_inputs=wiring), LOADER)
 
     config_b = copy.deepcopy(config_a)
     config_b["loader_stacks"][0]["loras"] = [_row("style.safetensors", 0.4)]
     config_b["prompts"][0]["text_boxes"][0]["text"] = "prompt b"
     _replace_character(nodes, config_b)
-    key_b = comfy_signature(_queue(bridge, nodes, config_b), LOADER)
+    key_b = comfy_signature(_queue(bridge, nodes, config_b, loader_inputs=wiring), LOADER)
 
     config_a_again = copy.deepcopy(config_a)
     config_a_again["prompts"][0]["text_boxes"][0]["text"] = "prompt a, edited"
     _replace_character(nodes, config_a_again)
-    key_a_again = comfy_signature(_queue(bridge, nodes, config_a_again), LOADER)
+    key_a_again = comfy_signature(_queue(bridge, nodes, config_a_again, loader_inputs=wiring), LOADER)
 
     assert key_a != key_b
     assert key_a == key_a_again
 
 
-def test_loaders_on_different_slots_and_managers_stay_independent(configured_nodes, bridge, comfy_signature):
+def test_loaders_on_different_slots_and_managers_stay_independent(
+    configured_nodes, dora_modules, bridge, comfy_signature, monkeypatch,
+):
     nodes = configured_nodes
-    detail_stack = {
-        "slot": "detail",
-        "label": "Detail",
-        "loras": [_row("detail.safetensors", 0.3)],
-        "loader_globals": {},
-    }
+    _, runtime = dora_modules
+    detail_stack = {"slot": "detail", "label": "Detail", "loras": [_row("detail.safetensors", 0.3)], "loader_globals": {}}
     first = _character("first", extra_stacks=[detail_stack])
     second = _character("second", rows=[_row("style.safetensors", 0.5)])
     store = _store(nodes)
     store.replace([first, second], store.revision())
 
-    payload = _queued_prompt(nodes, first)
-    prompt = payload["prompt"]
-    prompt["103"] = {"class_type": "DoRA Power LoRA Loader", "inputs": dict(prompt[LOADER]["inputs"], state_slot="detail")}
-    prompt["349"] = copy.deepcopy(prompt[MANAGER])
-    prompt["349"]["inputs"]["selected_character_id"] = second["id"]
-    prompt["349"]["inputs"]["selected_prompt_id"] = second["prompts"][0]["id"]
-    prompt["104"] = {"class_type": "DoRA Power LoRA Loader", "inputs": dict(prompt[LOADER]["inputs"], state_control=["349", 7])}
-    _bridge(bridge, nodes, payload)
+    def queue(first_character):
+        payload = _queued_prompt(nodes, first_character, loader_inputs=WIRINGS["state-link"])
+        prompt = payload["prompt"]
+        prompt["103"] = {"class_type": "DoRA Power LoRA Loader", "inputs": dict(prompt[LOADER]["inputs"], state_slot="detail")}
+        prompt["349"] = copy.deepcopy(prompt[MANAGER])
+        prompt["349"]["inputs"]["selected_character_id"] = second["id"]
+        prompt["349"]["inputs"]["selected_prompt_id"] = second["prompts"][0]["id"]
+        prompt["104"] = {"class_type": "DoRA Power LoRA Loader", "inputs": dict(prompt[LOADER]["inputs"], dora_state=["349", 0])}
+        return _bridge(bridge, nodes, payload)["prompt"]
 
-    def rows(node_id):
-        state = nodes._normalize_runtime_dora_state_payload(prompt[node_id]["inputs"]["state_control"])
-        slot = prompt[node_id]["inputs"]["state_slot"]
-        return [entry["lora"] for entry in nodes._parse_dora_state_lora_entries(state, slot)]
+    def rows(prompt, node_id):
+        state = nodes._normalize_runtime_dora_state_payload(prompt[node_id]["inputs"]["dora_state"])
+        return [entry["lora"] for entry in nodes._parse_dora_state_lora_entries(state, prompt[node_id]["inputs"]["state_slot"])]
 
-    assert rows(LOADER) == ["character.safetensors"]
-    assert rows("103") == ["detail.safetensors"]
-    assert rows("104") == ["style.safetensors"]
-    keys = {comfy_signature(prompt, node_id) for node_id in (LOADER, "103", "104")}
-    assert len(keys) == 3
+    prompt = queue(first)
+    assert rows(prompt, LOADER) == ["character.safetensors"]
+    assert rows(prompt, "103") == ["detail.safetensors"]
+    assert rows(prompt, "104") == ["style.safetensors"]
+    keys = {node_id: comfy_signature(prompt, node_id) for node_id in (LOADER, "103", "104")}
+    assert len(set(keys.values())) == 3
+
+    edited = copy.deepcopy(first)
+    edited["loader_stacks"][1]["loras"] = [_row("detail.safetensors", 0.6)]
+    store.replace([edited, second], store.revision())
+    prompt = queue(edited)
+    assert comfy_signature(prompt, LOADER) == keys[LOADER]
+    assert comfy_signature(prompt, "104") == keys["104"]
+    assert comfy_signature(prompt, "103") != keys["103"]
 
 
 def _run_loader_and_record(nodes, runtime, monkeypatch, loader_kwargs):
@@ -433,20 +537,131 @@ def test_loader_only_state_matches_state_manager_runtime_output(
     assert linked == bridged
 
 
-def test_loader_only_state_excludes_prompt_and_settings(configured_nodes, bridge):
+def test_loader_state_carries_only_the_loader_slot(configured_nodes, bridge):
     nodes = configured_nodes
-    character = _character("secret prompt text")
+    character = _base_character()
+    character["prompts"][0]["text_boxes"][0]["text"] = "secret prompt text"
     _replace_character(nodes, character)
-    state = _queue(bridge, nodes, character)[LOADER]["inputs"]["state_control"]
-    assert set(state) == {"version", "kind", "loader_stacks", "loras", "loader_globals"}
+    queued = _queue(bridge, nodes, character, loader_inputs=WIRINGS["state-link"])
+    state = queued[LOADER]["inputs"]["dora_state"]
+    assert state[SOURCE_KEY] == {"node": MANAGER, "output": 0}
+    assert [stack["slot"] for stack in state["loader_stacks"]] == ["default"]
     assert "secret prompt text" not in json.dumps(state)
+    assert "detail.safetensors" not in json.dumps(state)
 
 
-def test_frontend_literal_loader_state_is_left_untouched(configured_nodes, bridge):
+@pytest.mark.parametrize(
+    "stacks, slot, expected",
+    [
+        pytest.param(None, "default", ["character.safetensors"], id="present"),
+        pytest.param([{"slot": "main", "loras": [_row("character.safetensors", 0.8)]}], "default", ["style.safetensors"], id="renamed-away"),
+        pytest.param([{"slot": "detail", "loras": [_row("detail.safetensors", 0.3)]}], "default", ["style.safetensors"], id="removed"),
+        pytest.param([{"slot": "default", "loras": []}], "default", [], id="deliberately-empty"),
+        pytest.param([{"slot": "default", "loras": [_row("character.safetensors", 0.8)]}], "missing", ["style.safetensors"], id="missing-slot"),
+    ],
+)
+def test_slot_resolution_matches_state_manager_output(
+    configured_nodes, dora_modules, bridge, monkeypatch, stacks, slot, expected,
+):
+    nodes = configured_nodes
+    _, runtime = dora_modules
+    character = _character()
+    if stacks is not None:
+        character["loader_stacks"] = stacks
+    _replace_character(nodes, character)
+    loader_inputs = dict(
+        WIRINGS["state-link"],
+        state_slot=slot,
+        lora_1={"on": True, "lora": "style.safetensors", "strength": 0.25, "strengthTwo": 0.25},
+        broadcast_scale=0.75,
+    )
+    queued = _queue(bridge, nodes, character, loader_inputs=loader_inputs)
+    calls, _, _ = _effective(nodes, runtime, monkeypatch, queued)
+    assert [call["lora_name"] for call in calls] == expected
+
+    linked = _queued_prompt(nodes, character, loader_inputs=loader_inputs)
+    linked = _bridge(bridge, nodes, linked, loader_state_inputs=None)["prompt"]
+    assert linked[LOADER]["inputs"]["dora_state"] == [MANAGER, 0]
+    assert _effective(nodes, runtime, monkeypatch, queued) == _effective(nodes, runtime, monkeypatch, linked)
+
+
+def test_legacy_character_stack_and_globals_match_state_manager_output(
+    configured_nodes, dora_modules, bridge, monkeypatch,
+):
+    nodes = configured_nodes
+    _, runtime = dora_modules
+    character = _character()
+    character["loader_stacks"] = []
+    character["loras"] = [_row("detail.safetensors", 0.6, 0.2)]
+    character["globals"] = {"broadcast_scale": 0.5}
+    character["loader_globals"] = {"auto_strength_enabled": True}
+    _replace_character(nodes, character)
+    for wiring in ("control-link", "state-link"):
+        queued = _queue(bridge, nodes, character, loader_inputs=WIRINGS[wiring])
+        linked = _bridge(bridge, nodes, _queued_prompt(nodes, character, loader_inputs=WIRINGS[wiring]), loader_state_inputs=None)["prompt"]
+        assert _effective(nodes, runtime, monkeypatch, queued) == _effective(nodes, runtime, monkeypatch, linked)
+
+
+def test_linked_state_slot_keeps_manager_links(configured_nodes, bridge):
     nodes = configured_nodes
     character = _character()
     _replace_character(nodes, character)
-    literal = {"version": 2, "kind": "state_manager_control", "state": {"kind": "dora_state_manager_state"}}
+    payload = _queued_prompt(nodes, character, loader_inputs={"state_slot": ["300", 0], "dora_state": [MANAGER, 0]})
+    payload["prompt"]["300"] = {"class_type": "PrimitiveString", "inputs": {"value": "default"}}
+    queued = _bridge(bridge, nodes, payload)["prompt"]
+    assert queued[LOADER]["inputs"]["state_control"] == [MANAGER, 7]
+    assert queued[LOADER]["inputs"]["dora_state"] == [MANAGER, 0]
+
+
+@pytest.mark.parametrize("wiring", ["control-link", "state-link", "both-links"])
+def test_resubmitted_prompt_uses_one_current_library_revision(
+    configured_nodes, dora_modules, bridge, comfy_signature, monkeypatch, wiring,
+):
+    nodes = configured_nodes
+    _, runtime = dora_modules
+    character = _character("first prompt", rows=[_row("character.safetensors", 0.8, 0.8)])
+    _replace_character(nodes, character)
+    materialized = _queue(bridge, nodes, character, loader_inputs=WIRINGS[wiring])
+
+    changed = copy.deepcopy(character)
+    changed["loader_stacks"][0]["loras"] = [_row("character.safetensors", 1.2, 1.2)]
+    changed["prompts"][0]["text_boxes"][0]["text"] = "second prompt"
+    _replace_character(nodes, changed)
+
+    resubmitted = _bridge(bridge, nodes, {"prompt": copy.deepcopy(materialized)})["prompt"]
+    again = _bridge(bridge, nodes, {"prompt": copy.deepcopy(resubmitted)})["prompt"]
+    fresh = _queue(bridge, nodes, changed, loader_inputs=WIRINGS[wiring])
+
+    revision = _store(nodes).revision()
+    for prompt in (resubmitted, again):
+        manager_snapshot = json.loads(prompt[MANAGER]["inputs"]["ui_state_json"])["__dsm_queue_snapshot_v1"]
+        assert manager_snapshot["library_revision"] == revision
+        assert prompt[TEXT_BOX]["inputs"]["text"] == "second prompt"
+        assert prompt[LOADER]["inputs"] == fresh[LOADER]["inputs"]
+        assert _effective(nodes, runtime, monkeypatch, prompt) == _effective(nodes, runtime, monkeypatch, fresh)
+        assert comfy_signature(prompt, LOADER) == comfy_signature(fresh, LOADER)
+    if wiring != "control-link":
+        assert _effective(nodes, runtime, monkeypatch, fresh) != _effective(nodes, runtime, monkeypatch, materialized)
+
+
+def test_resubmission_restores_link_when_manager_cannot_be_frozen(configured_nodes, bridge):
+    nodes = configured_nodes
+    character = _character()
+    _replace_character(nodes, character)
+    materialized = _queue(bridge, nodes, character, loader_inputs=WIRINGS["both-links"])
+    assert not isinstance(materialized[LOADER]["inputs"]["dora_state"], list)
+
+    _replace_character(nodes, dict(character, prompts=[dict(character["prompts"][0], id=str(uuid.uuid4()))]))
+    resubmitted = _bridge(bridge, nodes, {"prompt": copy.deepcopy(materialized)})["prompt"]
+    assert resubmitted[LOADER]["inputs"]["state_control"] == [MANAGER, 7]
+    assert resubmitted[LOADER]["inputs"]["dora_state"] == [MANAGER, 0]
+
+
+def test_unmarked_literal_loader_state_is_left_untouched(configured_nodes, bridge):
+    nodes = configured_nodes
+    character = _character()
+    _replace_character(nodes, character)
+    literal = copy.deepcopy(WIRINGS["frontend-override-and-state-link"]["state_control"])
     queued = _queue(bridge, nodes, character, loader_inputs={"state_control": copy.deepcopy(literal)})
     assert queued[LOADER]["inputs"]["state_control"] == literal
 
@@ -485,3 +700,86 @@ def test_bridge_without_loader_state_callback_keeps_loader_link(configured_nodes
     _replace_character(nodes, character)
     queued = _bridge(bridge, nodes, _queued_prompt(nodes, character), loader_state_inputs=None)["prompt"]
     assert queued[LOADER]["inputs"]["state_control"] == [MANAGER, 7]
+
+
+@pytest.mark.parametrize("ordering_verified", [True, False])
+def test_validation_rejects_manager_selection_changed_after_loaders_were_frozen(
+    configured_nodes, bridge, ordering_verified,
+):
+    nodes = configured_nodes
+    character = _character()
+    other_prompt = dict(copy.deepcopy(character["prompts"][0]), id=str(uuid.uuid4()))
+    character["prompts"].append(other_prompt)
+    _replace_character(nodes, character)
+    queued = _bridge(
+        bridge, nodes, _queued_prompt(nodes, character, loader_inputs=WIRINGS["state-link"]),
+        ordering_verified=ordering_verified,
+    )["prompt"]
+    assert nodes.StateManager.VALIDATE_INPUTS(**queued[MANAGER]["inputs"]) is True
+
+    # A later on_prompt handler that re-selects the manager's preset would make it
+    # resolve a different state than the one its loaders were given.
+    queued[MANAGER]["inputs"]["selected_prompt_id"] = other_prompt["id"]
+    result = nodes.StateManager.VALIDATE_INPUTS(**queued[MANAGER]["inputs"])
+    assert isinstance(result, str) and "DoRA loaders" in result
+
+
+def test_validation_without_frozen_loaders_still_reresolves_selection(configured_nodes, bridge):
+    nodes = configured_nodes
+    character = _character()
+    other_prompt = dict(copy.deepcopy(character["prompts"][0]), id=str(uuid.uuid4()))
+    character["prompts"].append(other_prompt)
+    _replace_character(nodes, character)
+    queued = _bridge(bridge, nodes, _queued_prompt(nodes, character, loader_inputs={"state_control": None}))["prompt"]
+    queued[MANAGER]["inputs"]["selected_prompt_id"] = other_prompt["id"]
+    assert nodes.StateManager.VALIDATE_INPUTS(**queued[MANAGER]["inputs"]) is True
+
+
+def _file_signature(nodes, name="character.safetensors"):
+    return nodes._loader_cache_lora_file_signature(name)
+
+
+def test_file_signature_is_stable_for_an_untouched_file(configured_nodes):
+    nodes = configured_nodes
+    assert _file_signature(nodes) == _file_signature(nodes)
+
+
+def test_file_signature_detects_atomic_replacement_with_same_size_and_mtime(configured_nodes, tmp_path):
+    nodes = configured_nodes
+    path = pathlib.Path(nodes.folder_paths.get_full_path("loras", "character.safetensors"))
+    before = _file_signature(nodes)
+    stat = path.stat()
+    replacement = tmp_path / "replacement.tmp"
+    replacement.write_bytes(bytes(reversed(path.read_bytes())))
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    os.replace(replacement, path)
+    after = _file_signature(nodes)
+    assert after["size"] == before["size"] and after["mtime_ns"] == before["mtime_ns"]
+    assert after != before
+
+
+def test_file_signature_detects_same_size_rewrite_with_restored_mtime(configured_nodes):
+    nodes = configured_nodes
+    path = pathlib.Path(nodes.folder_paths.get_full_path("loras", "character.safetensors"))
+    before = _file_signature(nodes)
+    stat = path.stat()
+    time.sleep(0.01)
+    path.write_bytes(bytes(reversed(path.read_bytes())))
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    after = _file_signature(nodes)
+    assert after["mtime_ns"] == before["mtime_ns"]
+    assert after != before
+
+
+def test_file_signature_follows_symlink_retarget(configured_nodes, tmp_path):
+    nodes = configured_nodes
+    path = pathlib.Path(nodes.folder_paths.get_full_path("loras", "character.safetensors"))
+    target_a, target_b = tmp_path / "a.bin", tmp_path / "b.bin"
+    target_a.write_bytes(path.read_bytes())
+    target_b.write_bytes(path.read_bytes())
+    path.unlink()
+    path.symlink_to(target_a)
+    before = _file_signature(nodes)
+    path.unlink()
+    path.symlink_to(target_b)
+    assert _file_signature(nodes) != before
