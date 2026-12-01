@@ -133,6 +133,7 @@ def _queued_prompt(nodes, character, *, loader_inputs=None):
         "auto_strength_enabled": False,
     }
     loader.update(loader_inputs or {})
+    loader = {key: value for key, value in loader.items() if value is not None}
     return {
         "prompt": {
             MODEL_SOURCE: {"class_type": "TestModelSource", "inputs": {"ckpt_name": "base.safetensors"}},
@@ -269,12 +270,13 @@ def test_replacing_adapter_file_under_same_name_changes_loader_signature(
     nodes = configured_nodes
     character = _character()
     _replace_character(nodes, character)
-    before = comfy_signature(_queue(bridge, nodes, character), LOADER)
+    wiring = {"state_control": None, "dora_state": [MANAGER, 0]}
+    before = comfy_signature(_queue(bridge, nodes, character, loader_inputs=wiring), LOADER)
 
     path = nodes.folder_paths.get_full_path("loras", "character.safetensors")
     with open(path, "wb") as handle:
         handle.write(b"retrained adapter with different contents")
-    assert comfy_signature(_queue(bridge, nodes, character), LOADER) != before
+    assert comfy_signature(_queue(bridge, nodes, character, loader_inputs=wiring), LOADER) != before
 
 
 def test_upstream_model_change_still_invalidates_loader(configured_nodes, bridge, comfy_signature):
