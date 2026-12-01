@@ -16,6 +16,7 @@ _PROMPT_BRIDGE_HANDLER: Any = None
 
 _MANAGER_CLASSES = {"State Manager", "DoRA State Manager", "StateManager"}
 _TEXT_BOX_CLASSES = {"State Manager Text Box", "StateManagerTextBox"}
+_LOADER_CLASSES = {"DoRA Power LoRA Loader"}
 _IMPACT_CLASSES = {"ImpactWildcardProcessor", "ImpactWildcardEncode"}
 _IMPACT_PROCESSOR_CLASSES = {"ImpactWildcardProcessor"}
 _TIMELINE_HEADER = re.compile(r"(?m)^\s*\[[0-9]+(?:\.[0-9]+)?-[0-9]+(?:\.[0-9]+)?s\]\s*$")
@@ -518,6 +519,7 @@ def materialize_state_manager_impact_prompts(
     library_user_from_ui_state: Callable[[Any], str],
     text_for_box: Callable[[Optional[Dict[str, Any]], Any, Any], Optional[str]],
     resolve_snapshot: Optional[Callable[[Any, Any, Any, Any], Dict[str, Any]]] = None,
+    loader_state_for_payload: Optional[Callable[[Any], Optional[Dict[str, Any]]]] = None,
     ordering_verified: bool = True,
 ) -> int:
     """Freeze managed state once, materialize Impact input, and attach verified sidecars."""
@@ -527,6 +529,7 @@ def materialize_state_manager_impact_prompts(
 
     changed = 0
     snapshots: Dict[str, Dict[str, Any]] = {}
+    loader_states: Dict[str, Dict[str, Any]] = {}
     manager_context: Dict[str, Dict[str, Any]] = {}
     managed: Dict[str, Dict[str, Any]] = {}
 
@@ -584,11 +587,36 @@ def materialize_state_manager_impact_prompts(
             if int(snapshot.get("library_revision", -1)) >= 0:
                 _install_queue_snapshot(manager_inputs, snapshot)
                 changed += 1
+                # StateManager.resolve_state runs from the installed snapshot only
+                # when its selection inputs name the snapshot's preset.
+                if (
+                    loader_state_for_payload is not None
+                    and str(snapshot["character_id"]) == str(manager_inputs.get("selected_character_id") or "")
+                    and str(snapshot["prompt_id"]) == str(manager_inputs.get("selected_prompt_id") or "")
+                ):
+                    loader_state = loader_state_for_payload(snapshot["payload"])
+                    if loader_state is not None:
+                        loader_states[manager_id] = loader_state
         except Exception:
             _LOG.exception(
                 "[State Manager] backend prompt bridge could not freeze manager=%s",
                 manager_id,
             )
+
+    # A DoRA loader linked to a frozen State Manager reads only its loader stacks.
+    # Replace the link with that part of the snapshot so prompt, settings and
+    # library-revision changes stay out of the loader's execution-cache signature.
+    for loader_node in prompt.values():
+        if str(loader_node.get("class_type", "")) not in _LOADER_CLASSES:
+            continue
+        loader_inputs = _inputs(loader_node)
+        if loader_inputs is None:
+            continue
+        for input_name, manager_output in (("state_control", 7), ("dora_state", 0)):
+            manager_id, output_index = _link(loader_inputs.get(input_name))
+            if manager_id in loader_states and output_index == manager_output:
+                loader_inputs[input_name] = copy.deepcopy(loader_states[manager_id])
+                changed += 1
 
     # Materialize each managed Text Box from its owning manager's frozen payload.
     # This makes fan-out deterministic and keeps text/settings/references on one
@@ -844,6 +872,7 @@ def register_prompt_bridge(
     library_user_from_ui_state: Callable[[Any], str],
     text_for_box: Callable[[Optional[Dict[str, Any]], Any, Any], Optional[str]],
     resolve_snapshot: Optional[Callable[[Any, Any, Any, Any], Dict[str, Any]]] = None,
+    loader_state_for_payload: Optional[Callable[[Any], Optional[Dict[str, Any]]]] = None,
 ) -> None:
     global _PROMPT_BRIDGE_ORDERING_VERIFIED, _PROMPT_BRIDGE_SERVER, _PROMPT_BRIDGE_HANDLER
     _PROMPT_BRIDGE_ORDERING_VERIFIED = False
@@ -882,6 +911,7 @@ def register_prompt_bridge(
                 library_user_from_ui_state=library_user_from_ui_state,
                 text_for_box=text_for_box,
                 resolve_snapshot=resolve_snapshot,
+                loader_state_for_payload=loader_state_for_payload,
                 ordering_verified=request_ordering_verified,
             )
             return working

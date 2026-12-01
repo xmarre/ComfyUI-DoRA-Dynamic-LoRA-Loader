@@ -1618,6 +1618,15 @@ def _parse_dora_state_lora_entries(state_payload: Optional[Dict[str, Any]], stat
     return _manager_rows_to_lora_entries(rows)
 
 
+def _loader_state_payload(payload: Any) -> Optional[Dict[str, Any]]:
+    # Only the State Manager fields DoraPowerLoraLoader reads. Prompt text, settings
+    # and images stay out so editing them does not invalidate the loader's cached patches.
+    state = _normalize_runtime_dora_state_payload(payload)
+    if state is None:
+        return None
+    return {key: state[key] for key in ("version", "kind", "loader_stacks", "loras", "loader_globals")}
+
+
 def _state_payload_get_loader_global(state_payload: Optional[Dict[str, Any]], key: str, fallback: Any, state_slot: Any = "default") -> Any:
     stack = _select_state_loader_stack(state_payload, state_slot)
     if isinstance(stack, dict):
