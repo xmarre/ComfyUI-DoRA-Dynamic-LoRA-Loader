@@ -1535,6 +1535,64 @@ def _parse_dora_state_lora_entries(state_payload: Optional[Dict[str, Any]], stat
     return _manager_rows_to_lora_entries(rows)
 
 
+_LOADER_STATE_PROBE_ROW = {"enabled": True, "name": "__state_manager_probe__", "strength_model": 1.0, "strength_clip": 1.0}
+
+
+def _loader_slot_state(state: Dict[str, Any], state_slot: Any) -> Dict[str, Any]:
+    # The part of a normalized State Manager payload a loader on this slot reads.
+    # Labels are left out: no loader output uses them.
+    stack = _select_state_loader_stack(state, state_slot)
+    if stack is None:
+        # Keep the other slot names so the loader still finds no stack for its slot
+        # and falls back to its own rows and globals.
+        stacks = [{"slot": other["slot"]} for other in state["loader_stacks"]]
+    else:
+        stacks = [{"slot": stack["slot"], "loras": stack["loras"], "loader_globals": stack["loader_globals"]}]
+    return {"kind": _DORA_STATE_KIND, "loader_stacks": stacks}
+
+
+def _queued_snapshot_fed_loaders(ui_state_json: Any) -> bool:
+    parsed = _safe_json_load(ui_state_json, {})
+    snapshot = parsed.get(_QUEUE_SNAPSHOT_KEY) if isinstance(parsed, dict) else None
+    return isinstance(snapshot, dict) and snapshot.get("loader_state") is True
+
+
+def _manager_output_for_loader_input(input_name: str, state: Dict[str, Any]) -> Dict[str, Any]:
+    return _build_state_control_payload(state) if input_name == "state_control" else state
+
+
+def _queued_loader_state_inputs(inputs: Dict[str, Any], manager_payloads: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Replacements for a queued loader's state inputs linked to State Manager.
+
+    inputs holds the loader's literal inputs; manager_payloads maps each linked
+    state input to the snapshot payload its manager executes from. A replacement
+    carries only the slot this loader reads, or nothing when the loader ignores
+    that input. Returns None unless the loader's own cache key is unchanged.
+    """
+    slot = inputs.get("state_slot", "default")
+    states: Dict[str, Dict[str, Any]] = {}
+    resolved = dict(inputs)
+    for input_name, payload in manager_payloads.items():
+        state = _normalize_runtime_dora_state_payload(payload)
+        if state is None:
+            return None
+        states[input_name] = state
+        resolved[input_name] = _manager_output_for_loader_input(input_name, state)
+    expected = _dora_loader_cache_key_from_inputs(None, None, resolved)
+
+    replacements: Dict[str, Any] = {}
+    probe_stack = {"slot": _clean_loader_slot(slot, "default"), "loras": [_LOADER_STATE_PROBE_ROW], "loader_globals": {}}
+    for input_name, state in states.items():
+        probe = _manager_output_for_loader_input(input_name, dict(state, loader_stacks=[probe_stack]))
+        if _dora_loader_cache_key_from_inputs(None, None, dict(resolved, **{input_name: probe})) == expected:
+            replacements[input_name] = {}
+        else:
+            replacements[input_name] = _loader_slot_state(state, slot)
+    if _dora_loader_cache_key_from_inputs(None, None, dict(resolved, **replacements)) != expected:
+        return None
+    return replacements
+
+
 def _state_payload_get_loader_global(state_payload: Optional[Dict[str, Any]], key: str, fallback: Any, state_slot: Any = "default") -> Any:
     stack = _select_state_loader_stack(state_payload, state_slot)
     if isinstance(stack, dict):
@@ -1563,12 +1621,19 @@ def _loader_cache_lora_file_signature(lora_name: Any) -> Dict[str, Any]:
     if not path:
         out["missing"] = True
         return out
+    # File metadata, not a content hash. A rewrite changes mtime and, on POSIX
+    # filesystems, ctime; an atomic replacement changes the inode. Where ctime is
+    # the creation time (native Windows), a same-size rewrite that restores mtime
+    # is not detected.
+    out["path"] = os.path.realpath(path)
     try:
-        st = os.stat(path)
-        out["size"] = int(st.st_size)
-        out["mtime_ns"] = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1000000000)))
-    except Exception:
-        out["path"] = str(path)
+        st = os.stat(out["path"])
+    except OSError:
+        return out
+    out["size"] = int(st.st_size)
+    out["mtime_ns"] = int(st.st_mtime_ns)
+    out["ctime_ns"] = int(st.st_ctime_ns)
+    out["file_id"] = [int(st.st_dev), int(st.st_ino)]
     return out
 
 
@@ -6056,12 +6121,15 @@ class StateManager:
     ):
         library_user_id = _queued_library_user_from_ui_state(ui_state_json)
         queued_snapshot = _queued_state_manager_snapshot(ui_state_json)
+        runs_from_snapshot = (
+            queued_snapshot is not None
+            and queued_snapshot["character_id"] == str(selected_character_id or "")
+            and queued_snapshot["prompt_id"] == str(selected_prompt_id or "")
+        )
+        if not runs_from_snapshot and _queued_snapshot_fed_loaders(ui_state_json):
+            return "State Manager: the queued selection changed after connected DoRA loaders took their LoRA stacks from it. Queue the prompt again."
         try:
-            if not (
-                queued_snapshot is not None
-                and queued_snapshot["character_id"] == str(selected_character_id or "")
-                and queued_snapshot["prompt_id"] == str(selected_prompt_id or "")
-            ):
+            if not runs_from_snapshot:
                 _resolve_state_manager_selection(
                     state_json,
                     selected_character_id,

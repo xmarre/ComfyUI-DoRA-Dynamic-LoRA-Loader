@@ -16,6 +16,10 @@ _PROMPT_BRIDGE_HANDLER: Any = None
 
 _MANAGER_CLASSES = {"State Manager", "DoRA State Manager", "StateManager"}
 _TEXT_BOX_CLASSES = {"State Manager Text Box", "StateManagerTextBox"}
+_LOADER_CLASSES = {"DoRA Power LoRA Loader"}
+# Loader inputs fed by State Manager outputs: state_control (7) and dora_state (0).
+_LOADER_STATE_INPUTS = {"state_control": 7, "dora_state": 0}
+_LOADER_STATE_SOURCE_KEY = "__dsm_loader_state_source_v1"
 _IMPACT_CLASSES = {"ImpactWildcardProcessor", "ImpactWildcardEncode"}
 _IMPACT_PROCESSOR_CLASSES = {"ImpactWildcardProcessor"}
 _TIMELINE_HEADER = re.compile(r"(?m)^\s*\[[0-9]+(?:\.[0-9]+)?-[0-9]+(?:\.[0-9]+)?s\]\s*$")
@@ -289,6 +293,36 @@ def _install_queue_snapshot(manager_inputs: Dict[str, Any], snapshot: Dict[str, 
     )
 
 
+def _mark_queue_snapshot_loader_state(manager_inputs: Dict[str, Any]) -> None:
+    # StateManager.VALIDATE_INPUTS rejects the prompt if this manager stops
+    # running from the snapshot its loaders were given.
+    ui_state = _parse_ui_state(manager_inputs.get("ui_state_json", ""))
+    ui_state["__dsm_queue_snapshot_v1"]["loader_state"] = True
+    manager_inputs["ui_state_json"] = json.dumps(
+        ui_state,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def _restore_loader_state_links(prompt: Dict[str, Dict[str, Any]], loader_inputs: Dict[str, Any]) -> int:
+    """Turn state inputs this bridge replaced in an earlier submission back into links."""
+    restored = 0
+    for input_name, manager_output in _LOADER_STATE_INPUTS.items():
+        value = loader_inputs.get(input_name)
+        source = value.get(_LOADER_STATE_SOURCE_KEY) if isinstance(value, dict) else None
+        if not isinstance(source, dict) or source.get("output") != manager_output:
+            continue
+        manager_id = str(source.get("node", ""))
+        manager = _node(prompt, manager_id)
+        if manager is None or str(manager.get("class_type", "")) not in _MANAGER_CLASSES:
+            continue
+        loader_inputs[input_name] = [manager_id, manager_output]
+        restored += 1
+    return restored
+
+
 def _continuum_provider(class_type: Any) -> Optional[Dict[str, Any]]:
     """Discover the public provider only through ComfyUI's registered node classes."""
     try:
@@ -518,6 +552,7 @@ def materialize_state_manager_impact_prompts(
     library_user_from_ui_state: Callable[[Any], str],
     text_for_box: Callable[[Optional[Dict[str, Any]], Any, Any], Optional[str]],
     resolve_snapshot: Optional[Callable[[Any, Any, Any, Any], Dict[str, Any]]] = None,
+    loader_state_inputs: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     ordering_verified: bool = True,
 ) -> int:
     """Freeze managed state once, materialize Impact input, and attach verified sidecars."""
@@ -527,6 +562,7 @@ def materialize_state_manager_impact_prompts(
 
     changed = 0
     snapshots: Dict[str, Dict[str, Any]] = {}
+    loader_sources: Dict[str, Dict[str, Any]] = {}
     manager_context: Dict[str, Dict[str, Any]] = {}
     managed: Dict[str, Dict[str, Any]] = {}
 
@@ -584,11 +620,72 @@ def materialize_state_manager_impact_prompts(
             if int(snapshot.get("library_revision", -1)) >= 0:
                 _install_queue_snapshot(manager_inputs, snapshot)
                 changed += 1
+                # StateManager.resolve_state runs from the installed snapshot only
+                # when its selection inputs name the snapshot's preset.
+                if (
+                    str(snapshot["character_id"]) == str(manager_inputs.get("selected_character_id") or "")
+                    and str(snapshot["prompt_id"]) == str(manager_inputs.get("selected_prompt_id") or "")
+                ):
+                    loader_sources[manager_id] = snapshot["payload"]
         except Exception:
             _LOG.exception(
                 "[State Manager] backend prompt bridge could not freeze manager=%s",
                 manager_id,
             )
+
+    # A DoRA loader reads only its own slot's stack from a State Manager. Replace
+    # its links to a frozen manager with that part of the snapshot, so prompt,
+    # settings, other slots and library revisions stay out of the loader's
+    # execution-cache signature. Replacements name their manager link and are
+    # turned back into it on every submission, so a resubmitted prompt resolves
+    # manager and loaders from one current snapshot.
+    frozen_managers = set()
+    for loader_id, loader_node in prompt.items():
+        if str(loader_node.get("class_type", "")) not in _LOADER_CLASSES:
+            continue
+        loader_inputs = _inputs(loader_node)
+        if loader_inputs is None:
+            continue
+        changed += _restore_loader_state_links(prompt, loader_inputs)
+        if loader_state_inputs is None:
+            continue
+        literal_inputs: Dict[str, Any] = {}
+        linked_managers: Optional[Dict[str, str]] = {}
+        for input_name, value in loader_inputs.items():
+            if input_name in ("model", "clip"):
+                continue
+            manager_id, output_index = _link(value)
+            if manager_id is None:
+                literal_inputs[input_name] = value
+            elif manager_id in loader_sources and _LOADER_STATE_INPUTS.get(input_name) == output_index:
+                linked_managers[input_name] = manager_id
+            else:
+                # Any other runtime-resolved input (a linked state_slot, a state
+                # input from an unfrozen source) keeps the original graph.
+                linked_managers = None
+                break
+        if not linked_managers:
+            continue
+        try:
+            replacements = loader_state_inputs(
+                literal_inputs,
+                {input_name: loader_sources[manager_id] for input_name, manager_id in linked_managers.items()},
+            )
+        except Exception:
+            _LOG.exception("[State Manager] keeping State Manager links of DoRA loader=%s", loader_id)
+            continue
+        if replacements is None:
+            continue
+        for input_name, replacement in replacements.items():
+            manager_id = linked_managers[input_name]
+            loader_inputs[input_name] = copy.deepcopy(dict(
+                replacement,
+                **{_LOADER_STATE_SOURCE_KEY: {"node": manager_id, "output": _LOADER_STATE_INPUTS[input_name]}},
+            ))
+            frozen_managers.add(manager_id)
+            changed += 1
+    for manager_id in frozen_managers:
+        _mark_queue_snapshot_loader_state(_inputs(prompt[manager_id]))
 
     # Materialize each managed Text Box from its owning manager's frozen payload.
     # This makes fan-out deterministic and keeps text/settings/references on one
@@ -844,6 +941,7 @@ def register_prompt_bridge(
     library_user_from_ui_state: Callable[[Any], str],
     text_for_box: Callable[[Optional[Dict[str, Any]], Any, Any], Optional[str]],
     resolve_snapshot: Optional[Callable[[Any, Any, Any, Any], Dict[str, Any]]] = None,
+    loader_state_inputs: Optional[Callable[[Dict[str, Any], Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
 ) -> None:
     global _PROMPT_BRIDGE_ORDERING_VERIFIED, _PROMPT_BRIDGE_SERVER, _PROMPT_BRIDGE_HANDLER
     _PROMPT_BRIDGE_ORDERING_VERIFIED = False
@@ -882,6 +980,7 @@ def register_prompt_bridge(
                 library_user_from_ui_state=library_user_from_ui_state,
                 text_for_box=text_for_box,
                 resolve_snapshot=resolve_snapshot,
+                loader_state_inputs=loader_state_inputs,
                 ordering_verified=request_ordering_verified,
             )
             return working
