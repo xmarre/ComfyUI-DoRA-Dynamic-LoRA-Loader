@@ -45,6 +45,7 @@ def _tiny_model_and_clip():
     clip.tokenizer = None
     clip.layer_idx = None
     clip.tokenizer_options = {}
+    clip.tokenizer_metadata = {}
     clip.use_clip_schedule = False
     clip.apply_hooks_to_conds = None
     return model, clip

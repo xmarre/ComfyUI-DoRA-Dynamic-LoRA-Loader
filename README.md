@@ -172,6 +172,13 @@ Auto-strength still does **extra loader-time compute**, especially for:
 - **high-rank DoRAs**
 - large backbones such as **Flux / Flux2**
 
+The canvas shows the auto-strength summary and all logical-group pages. For
+complete per-base diagnostics, connect `auto_strength_report_json` or
+`analysis_report` to a text display or save node. These string outputs keep
+their existing format. The loader publishes only the canvas summary to the
+execution event and job history. Connecting a display node can publish the
+full report again through that node's own UI output.
+
 However, current versions are **much faster than the earlier CPU-bound analysis path** when you choose the explicit GPU analysis mode.
 
 The loader now supports an **auto-strength analysis device** option:

@@ -6026,6 +6026,59 @@ def _build_auto_strength_stack_text_report(stack_report: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _loader_report_result(model, clip, stack_report, lora_stack_payload):
+    # The canvas needs every group's display values, but never reads per-base
+    # diagnostics. Keep the two downstream STRING outputs byte-for-byte intact.
+    summary_rows = []
+    for row in stack_report["rows"]:
+        summary_row = {key: value for key, value in row.items() if key != "report"}
+        report = row.get("report")
+        if report is not None:
+            summary_row["report"] = {
+                key: report[key]
+                for key in (
+                    "analyzable_bases", "mapped_bases", "measured_bases", "ratio_floor",
+                    "ratio_ceiling", "logical_groups_measured", "logical_groups_total",
+                    "analysis_load_device",
+                )
+                if key in report
+            }
+            summary_row["report"]["cohorts"] = [
+                {
+                    key: cohort[key]
+                    for key in (
+                        "group", "family", "semantic_role", "depth_gain_min_raw",
+                        "depth_gain_max_raw", "role_gain_raw", "corrected_logical_count",
+                        "outlier_candidate_count",
+                    )
+                    if key in cohort
+                }
+                for cohort in report.get("cohorts", [])
+            ]
+            if "logical_groups" in report:
+                summary_row["report"]["logical_groups"] = [
+                    {
+                        key: group[key]
+                        for key in ("logical_id", "fanout", "ratio_applied", "measured_base_count")
+                        if key in group
+                    }
+                    for group in report["logical_groups"]
+                ]
+        summary_rows.append(summary_row)
+
+    summary = {**stack_report, "rows": summary_rows}
+    return {
+        "result": (
+            model,
+            clip,
+            _auto_strength_json_dumps(stack_report, pretty=True),
+            _build_auto_strength_stack_text_report(stack_report),
+            lora_stack_payload,
+        ),
+        "ui": {"auto_strength_summary_json": (_auto_strength_json_dumps(summary),)},
+    }
+
+
 class StateManager:
     """
     Workflow-bound view of the persistent State Manager library. Workflows serialize
@@ -6826,49 +6879,19 @@ class DoraPowerLoraLoader:
         }
         lora_stack_payload = _build_lora_stack_payload(entries, loader_globals_payload, state_slot)
 
-        if not stack_enabled:
-            stack_report = {
-                "schema": 1,
-                "kind": "dora_power_lora_auto_strength_stack_report",
-                "auto_strength_enabled": auto_strength_enabled,
-                "auto_strength_device": auto_strength_device,
-                "ratio_floor": auto_strength_ratio_floor,
-                "ratio_ceiling": auto_strength_ratio_ceiling,
-                "residual_beta": auto_strength_residual_beta,
-                "depth_trend": auto_strength_depth_trend,
-                "rows": report_rows,
-            }
-            report_json = _auto_strength_json_dumps(stack_report, pretty=True)
-            report_text = _build_auto_strength_stack_text_report(stack_report)
-            return {
-                "result": (model, clip, report_json, report_text, lora_stack_payload),
-                "ui": {
-                    "auto_strength_report_json": (report_json,),
-                    "analysis_report": (report_text,),
-                },
-            }
-
-        if not entries:
-            stack_report = {
-                "schema": 1,
-                "kind": "dora_power_lora_auto_strength_stack_report",
-                "auto_strength_enabled": auto_strength_enabled,
-                "auto_strength_device": auto_strength_device,
-                "ratio_floor": auto_strength_ratio_floor,
-                "ratio_ceiling": auto_strength_ratio_ceiling,
-                "residual_beta": auto_strength_residual_beta,
-                "depth_trend": auto_strength_depth_trend,
-                "rows": report_rows,
-            }
-            report_json = _auto_strength_json_dumps(stack_report, pretty=True)
-            report_text = _build_auto_strength_stack_text_report(stack_report)
-            return {
-                "result": (model, clip, report_json, report_text, lora_stack_payload),
-                "ui": {
-                    "auto_strength_report_json": (report_json,),
-                    "analysis_report": (report_text,),
-                },
-            }
+        stack_report = {
+            "schema": 1,
+            "kind": "dora_power_lora_auto_strength_stack_report",
+            "auto_strength_enabled": auto_strength_enabled,
+            "auto_strength_device": auto_strength_device,
+            "ratio_floor": auto_strength_ratio_floor,
+            "ratio_ceiling": auto_strength_ratio_ceiling,
+            "residual_beta": auto_strength_residual_beta,
+            "depth_trend": auto_strength_depth_trend,
+            "rows": report_rows,
+        }
+        if not stack_enabled or not entries:
+            return _loader_report_result(model, clip, stack_report, lora_stack_payload)
 
         # Clone once, then apply multiple loras onto the same patched instances.
         new_model = model.clone() if model is not None else None
@@ -6977,23 +7000,4 @@ class DoraPowerLoraLoader:
             )
             report_rows.append(row_info)
 
-        stack_report = {
-            "schema": 1,
-            "kind": "dora_power_lora_auto_strength_stack_report",
-            "auto_strength_enabled": auto_strength_enabled,
-            "auto_strength_device": auto_strength_device,
-            "ratio_floor": auto_strength_ratio_floor,
-            "ratio_ceiling": auto_strength_ratio_ceiling,
-            "residual_beta": auto_strength_residual_beta,
-            "depth_trend": auto_strength_depth_trend,
-            "rows": report_rows,
-        }
-        report_json = _auto_strength_json_dumps(stack_report, pretty=True)
-        report_text = _build_auto_strength_stack_text_report(stack_report)
-        return {
-            "result": (new_model, new_clip, report_json, report_text, lora_stack_payload),
-            "ui": {
-                "auto_strength_report_json": (report_json,),
-                "analysis_report": (report_text,),
-            },
-        }
+        return _loader_report_result(new_model, new_clip, stack_report, lora_stack_payload)
