@@ -12,6 +12,8 @@ function makeCanvasContext() {
     arc: noop,
     beginPath: noop,
     fill: noop,
+    lineTo: noop,
+    moveTo: noop,
     fillText(text) {
       labels.push(String(text));
     },
@@ -33,6 +35,7 @@ async function loadLoaderExtension() {
   const previousLiteGraph = globalThis.LiteGraph;
   const previousStateManagerSyncApi = globalThis.__doraStateManagerSyncApi;
   const syncCalls = [];
+  const listeners = new Map();
 
   globalThis.fetch = async () => ({
     ok: true,
@@ -49,7 +52,7 @@ async function loadLoaderExtension() {
     },
   };
   globalThis.__doraWidgetCompatibilityTestApi = {
-    addEventListener() {},
+    addEventListener(name, listener) { listeners.set(name, listener); },
   };
   globalThis.__doraStateManagerSyncApi = {
     loaderStateChanged(node, details = {}) {
@@ -86,7 +89,7 @@ async function loadLoaderExtension() {
   }
 
   assert.ok(extension, "loader extension should register");
-  return { cleanup, extension, syncCalls };
+  return { cleanup, extension, syncCalls, listeners };
 }
 
 function makeNodeType() {
@@ -238,6 +241,57 @@ test("frontend normalization and rebuilds preserve live DoRA custom widget behav
     assert.equal(typeof reportWidget.draw, "function");
     assert.equal(typeof reportWidget.mouse, "function");
     assert.equal(typeof reportWidget._displayRows, "function");
+  } finally {
+    cleanup();
+  }
+});
+
+
+test("auto-strength widget accepts current summaries and legacy executed reports", async () => {
+  const { cleanup, extension, listeners } = await loadLoaderExtension();
+  try {
+    const NodeType = makeNodeType();
+    await extension.beforeRegisterNodeDef(NodeType, {
+      display_name: NODE_CLASS,
+      name: NODE_CLASS,
+    });
+    const node = new NodeType();
+    node.comfyClass = NODE_CLASS;
+    node.onNodeCreated();
+    await new Promise((resolve) => setImmediate(resolve));
+    globalThis.__doraWidgetCompatibilityTestApp.graph = {
+      getNodeById: (id) => Number(id) === node.id ? node : null,
+    };
+    const handler = listeners.get("executed");
+    assert.equal(typeof handler, "function");
+    const reportWidget = node.widgets.find((item) => item.name === "auto_strength_visualization");
+    for (const [key, ratio] of [
+      ["auto_strength_report_json", 1.15],
+      ["auto_strength_summary_json", 1.25],
+    ]) {
+      handler({
+        detail: {
+          node: node.id,
+          output: {
+            [key]: [JSON.stringify({
+              rows: [{
+                row_index: 0,
+                status: "analyzed",
+                lora_name: "test.safetensors",
+                report: {
+                  ratio_floor: 0.1,
+                  ratio_ceiling: 2,
+                  logical_groups: [{ logical_id: "attention", fanout: 1, ratio_applied: ratio }],
+                },
+              }],
+            })],
+          },
+        },
+      });
+      const context = makeCanvasContext();
+      reportWidget.draw(context, node, 360, 0, reportWidget.computeSize(360)[1]);
+      assert.ok(context.labels.includes(`${ratio.toFixed(2)}×`));
+    }
   } finally {
     cleanup();
   }

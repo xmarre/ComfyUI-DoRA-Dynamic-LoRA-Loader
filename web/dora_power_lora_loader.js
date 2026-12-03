@@ -384,8 +384,6 @@ function parseExecutionOutputValue(output, key) {
 function clearExecutionReport(node) {
   if (!node) return;
   node._doraAutoStrengthReport = null;
-  node._doraAutoStrengthReportJson = "";
-  node._doraAutoStrengthReportText = "";
   node._doraAutoStrengthExpanded = {};
   syncNodeHeightToContent(node);
   node.setDirtyCanvas?.(true, true);
@@ -447,7 +445,7 @@ function resolveReportTargetNode(rootGraph, detail) {
   return null;
 }
 
-function applyExecutionReportToNode(node, reportJson, reportText) {
+function applyExecutionReportToNode(node, reportJson) {
   if (!node) return;
   let parsed = null;
   if (typeof reportJson === "string" && reportJson.trim()) {
@@ -458,8 +456,6 @@ function applyExecutionReportToNode(node, reportJson, reportText) {
     }
   }
   node._doraAutoStrengthReport = parsed;
-  node._doraAutoStrengthReportJson = typeof reportJson === "string" ? reportJson : "";
-  node._doraAutoStrengthReportText = typeof reportText === "string" ? reportText : "";
   node._doraAutoStrengthExpanded = node._doraAutoStrengthExpanded || {};
   syncNodeHeightToContent(node);
   node.setDirtyCanvas?.(true, true);
@@ -474,14 +470,14 @@ function installExecutionListener() {
   api.addEventListener("executed", (event) => {
     const detail = event?.detail || event || {};
     const output = detail?.output || {};
-    const reportJson = parseExecutionOutputValue(output, "auto_strength_report_json");
-    const reportText = parseExecutionOutputValue(output, "analysis_report");
-    if (typeof reportJson !== "string" && typeof reportText !== "string") return;
+    const reportJson = parseExecutionOutputValue(output, "auto_strength_summary_json")
+      ?? parseExecutionOutputValue(output, "auto_strength_report_json");
+    if (typeof reportJson !== "string") return;
 
     const node = resolveReportTargetNode(app.graph, detail);
     if (!node) return;
 
-    applyExecutionReportToNode(node, reportJson, reportText);
+    applyExecutionReportToNode(node, reportJson);
   });
 }
 
