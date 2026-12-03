@@ -1,3 +1,4 @@
+import json
 import math
 
 import pytest
@@ -1302,3 +1303,64 @@ def test_loader_node_exposes_depth_trend_with_default_zero(dora_modules):
         {"auto_strength_depth_trend": "0.25", "auto_strength_residual_beta": 0.75}
     )
     assert normalized == {"auto_strength_depth_trend": 0.25, "auto_strength_residual_beta": 0.75}
+
+
+def test_renderable_auto_strength_summary_keeps_full_diagnostics_on_result_ports(dora_modules):
+    nodes, _ = dora_modules
+    groups = [
+        {
+            "logical_id": f"blocks.{index}.attention",
+            "fanout": 1,
+            "ratio_applied": 1.25,
+            "measured_base_count": 1,
+            "bases": [{"base": "layer", "private_detail": "x" * 4000}],
+        }
+        for index in range(1200)
+    ]
+    report = {
+        "auto_strength_enabled": True,
+        "auto_strength_device": "cpu",
+        "ratio_floor": 0.1,
+        "ratio_ceiling": 3.0,
+        "rows": [{
+            "row_index": 0,
+            "lora_name": "fixture",
+            "status": "analyzed",
+            "report": {
+                "logical_groups_total": len(groups),
+                "logical_groups_measured": len(groups),
+                "logical_groups": groups,
+                "cohorts": [{"group": "MODEL", "family": "linear", "role_gain_raw": 1.25}],
+            },
+        }],
+    }
+    model, clip, stack = object(), object(), object()
+    results = nodes._loader_report_result(model, clip, report, stack)
+    assert results["result"] == (
+        model,
+        clip,
+        nodes._auto_strength_json_dumps(report, pretty=True),
+        nodes._build_auto_strength_stack_text_report(report),
+        stack,
+    )
+
+    [summary_json] = results["ui"].pop("auto_strength_summary_json")
+    assert not results["ui"]
+    summary = json.loads(summary_json)
+    projected = summary["rows"][0]["report"]
+    assert projected["logical_groups"] == [
+        {key: value for key, value in group.items() if key != "bases"}
+        for group in groups
+    ]
+    assert projected["cohorts"] == report["rows"][0]["report"]["cohorts"]
+    assert len(summary_json) < len(results["result"][2]) / 20
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_loader_reports_empty_stacks_without_changing_model_or_clip(dora_modules, enabled):
+    nodes, _ = dora_modules
+    model, clip = object(), object()
+    result = nodes.DoraPowerLoraLoader().load_loras(model, clip, stack_enabled=enabled)
+    assert result["result"][:2] == (model, clip)
+    assert json.loads(result["result"][2])["rows"] == []
+    assert json.loads(result["ui"]["auto_strength_summary_json"][0])["rows"] == []
