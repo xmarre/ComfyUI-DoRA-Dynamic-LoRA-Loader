@@ -43,14 +43,15 @@ def _load_real_wildcards(source_root: Path):
     return impact, module
 
 
-def _compile_reviewed_defs(path: Path, names: set[str], namespace: dict):
+def _compile_reviewed_defs(path: Path, names: set[str], namespace: dict, optional: set[str] = frozenset()):
+    """Compile the named top-level definitions; ``optional`` ones are compiled when the source has them."""
     source = path.read_text(encoding="utf-8")
     tree = ast.parse(source, filename=str(path))
     selected = [
         node
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        and node.name in names
+        and (node.name in names or node.name in optional)
     ]
     missing = names - {node.name for node in selected}
     if missing:
@@ -65,8 +66,8 @@ class _PromptServerInstance:
     def __init__(self):
         self.feedback = []
 
-    def send_sync(self, event, payload):
-        self.feedback.append((event, payload))
+    def send_sync(self, event, payload, sid=None):
+        self.feedback.append((event, payload, sid))
 
 
 @pytest.fixture()
@@ -102,6 +103,8 @@ def impact_contract():
         source_root / "modules" / "impact" / "impact_server.py",
         {"find_input_value", "onprompt_populate_wildcards"},
         server_ns,
+        # Linked wildcard_text resolution helper of Impact revisions that resolve it at queue time.
+        optional={"resolve_wildcard_text_input"},
     )
 
     processor_ns = {"impact": impact}
@@ -116,6 +119,27 @@ def impact_contract():
         processor_ns["ImpactWildcardProcessor"],
         prompt_server.instance,
     )
+
+
+def _processed(processor_cls, wildcards, **inputs):
+    """The Processor's processed text; validates the optional expansion-provenance output.
+
+    Impact Pack revisions with expansion provenance return a second output, a JSON record whose
+    hash names the processed text; earlier revisions return the text alone.
+    """
+    result = processor_cls().doit(**inputs)
+    assert isinstance(result, tuple) and len(result) in (1, 2)
+    text = result[0]
+    if len(result) == 2:
+        import hashlib
+        import json
+
+        record = json.loads(result[1])
+        assert record["format"] == "wildcard_provenance" and record["version"] == 1
+        assert record["text_sha256"] == hashlib.sha256(text.encode("utf-8")).hexdigest()
+        for expansion in record["expansions"]:
+            assert text[expansion["start"]:expansion["end"]] == expansion["text"]
+    return text
 
 
 def _payload(*, mode: str, wildcard_text: str, populated_text: str, seed=123):
@@ -159,7 +183,7 @@ def test_real_impact_populate_handler_and_processor_match_reviewed_wildcard_engi
     # Impact execution processes populated_text again. Since queue expansion has
     # consumed the controlled wildcard, this must preserve the exact expanded
     # document passed downstream.
-    assert processor_cls().doit(**inputs) == (expected,)
+    assert _processed(processor_cls, wildcards, **inputs) == expected
 
 
 def test_real_impact_linked_seed_supported_queue_lookup_matches_literal_seed(impact_contract):
@@ -185,7 +209,7 @@ def test_real_impact_linked_seed_supported_queue_lookup_matches_literal_seed(imp
     # ComfyUI resolves the linked INT before execution; the Processor then sees
     # the same seed value as the queue handler.
     execution_inputs = {**inputs, "seed": 123}
-    assert processor_cls().doit(**execution_inputs) == (expected,)
+    assert _processed(processor_cls, wildcards, **execution_inputs) == expected
 
 
 def test_real_impact_unresolved_linked_seed_preserves_native_queue_skip_and_later_resolution(impact_contract):
@@ -210,7 +234,7 @@ def test_real_impact_unresolved_linked_seed_preserves_native_queue_skip_and_late
     # Simulate normal executor resolution after Impact intentionally skipped
     # queue-time expansion. No derived/replacement seed is invented.
     execution_inputs = {**inputs, "seed": 123}
-    assert processor_cls().doit(**execution_inputs) == (wildcards.process(template, 123),)
+    assert _processed(processor_cls, wildcards, **execution_inputs) == wildcards.process(template, 123)
 
 
 def test_real_impact_fixed_skips_queue_expansion_but_processes_populated_text_at_execution(impact_contract):
@@ -227,7 +251,7 @@ def test_real_impact_fixed_skips_queue_expansion_but_processes_populated_text_at
     inputs = payload["prompt"]["12"]["inputs"]
     assert inputs["mode"] == "fixed"
     assert inputs["populated_text"] == populated
-    assert processor_cls().doit(**inputs) == (wildcards.process(populated, 77),)
+    assert _processed(processor_cls, wildcards, **inputs) == wildcards.process(populated, 77)
 
 
 def test_real_impact_reproduce_skips_queue_expansion_and_keeps_execution_semantics(impact_contract):
@@ -240,14 +264,25 @@ def test_real_impact_reproduce_skips_queue_expansion_and_keeps_execution_semanti
         seed=91,
     )
 
+    # The current Impact companion consumes a frontend-only receipt and emits a
+    # client-scoped atomic wildcard event. Older upstream handlers leave the
+    # unknown receipt alone and still emit their historical widget feedback.
+    payload["client_id"] = "test-client"
+    payload["prompt"]["12"]["inputs"]["wildcard_feedback_id"] = "a" * 32
     handler(payload)
     inputs = payload["prompt"]["12"]["inputs"]
+    scoped = "wildcard_feedback_id" not in inputs
+    inputs.pop("wildcard_feedback_id", None)
     assert inputs["mode"] == "reproduce"
     assert inputs["populated_text"] == populated
-    assert processor_cls().doit(**inputs) == (wildcards.process(populated, 91),)
-    assert any(
-        event == "impact-node-feedback"
-        and item.get("widget_name") == "mode"
-        and item.get("value") == "populate"
-        for event, item in server.feedback
-    )
+    assert _processed(processor_cls, wildcards, **inputs) == wildcards.process(populated, 91)
+    if scoped:
+        assert server.feedback == [("impact-wildcard-feedback", {
+            "node_id": "12", "feedback_id": "a" * 32, "mode": "populate"}, "test-client")]
+    else:
+        assert any(
+            event == "impact-node-feedback"
+            and item.get("widget_name") == "mode"
+            and item.get("value") == "populate"
+            for event, item, _ in server.feedback
+        )
