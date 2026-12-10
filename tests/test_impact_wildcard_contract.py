@@ -66,8 +66,8 @@ class _PromptServerInstance:
     def __init__(self):
         self.feedback = []
 
-    def send_sync(self, event, payload):
-        self.feedback.append((event, payload))
+    def send_sync(self, event, payload, sid=None):
+        self.feedback.append((event, payload, sid))
 
 
 @pytest.fixture()
@@ -264,14 +264,25 @@ def test_real_impact_reproduce_skips_queue_expansion_and_keeps_execution_semanti
         seed=91,
     )
 
+    # The current Impact companion consumes a frontend-only receipt and emits a
+    # client-scoped atomic wildcard event. Older upstream handlers leave the
+    # unknown receipt alone and still emit their historical widget feedback.
+    payload["client_id"] = "test-client"
+    payload["prompt"]["12"]["inputs"]["wildcard_feedback_id"] = "a" * 32
     handler(payload)
     inputs = payload["prompt"]["12"]["inputs"]
+    scoped = "wildcard_feedback_id" not in inputs
+    inputs.pop("wildcard_feedback_id", None)
     assert inputs["mode"] == "reproduce"
     assert inputs["populated_text"] == populated
     assert _processed(processor_cls, wildcards, **inputs) == wildcards.process(populated, 91)
-    assert any(
-        event == "impact-node-feedback"
-        and item.get("widget_name") == "mode"
-        and item.get("value") == "populate"
-        for event, item in server.feedback
-    )
+    if scoped:
+        assert server.feedback == [("impact-wildcard-feedback", {
+            "node_id": "12", "feedback_id": "a" * 32, "mode": "populate"}, "test-client")]
+    else:
+        assert any(
+            event == "impact-node-feedback"
+            and item.get("widget_name") == "mode"
+            and item.get("value") == "populate"
+            for event, item, _ in server.feedback
+        )
