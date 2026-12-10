@@ -93,6 +93,20 @@ jobs:
           IMPACT_PACK_SOURCE: ${{ github.workspace }}/.impact-pack-source
         run: python -m pytest -q test_impact_wildcard_contract.py
 
+      - name: Check out Impact companion with scoped wildcard feedback
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          repository: xmarre/ComfyUI-Impact-Pack
+          ref: f97ff751fe7ce7b3d444e64ba3fcaaf369b64639
+          path: .impact-pack-companion
+
+      - name: Execute the same contract against the Impact companion
+        working-directory: /tmp/dora-impact-contract
+        env:
+          IMPACT_PACK_SOURCE: ${{ github.workspace }}/.impact-pack-companion
+        run: python -m pytest -q test_impact_wildcard_contract.py
+
   compatibility-and-runtime-bypass:
     name: ComfyUI ${{ matrix.comfy_version }} compatibility/runtime tests
     strategy:
