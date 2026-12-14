@@ -1,0 +1,215 @@
+// Use the pinned editor contract fixture, or pass real object_info JSON as the first argument.
+import {chromium} from "playwright";
+import {readFile} from "node:fs/promises";
+import assert from "node:assert/strict";
+const field=(type,def,extra={})=>[type,{default:def,...extra}];
+const fixture={
+  Krea2SemanticTextEncode:{input:{required:{case_sensitive:field("BOOLEAN",true),whole_word:field("BOOLEAN",true),
+    occurrences:field(["all","first"],"all"),counterfactual:field(["none","remove","replace"],"none"),replacement:field("STRING","")},
+    optional:{inline_weights:field("BOOLEAN",false),counterfactual_groups:field("STRING",""),semantic_selection:["SEMANTIC_SELECTION_V1",{forceInput:true}]}}},
+  Krea2TokenGuidance:{input:{required:{enabled:field("BOOLEAN",true),mode:field(["independent_residual","selective_log_odds"],"independent_residual"),
+    gain:field("FLOAT",1,{min:2**-8,max:2**8}),sigma_start:field("FLOAT",1,{min:0,max:1}),sigma_end:field("FLOAT",0,{min:0,max:1}),
+    schedule:field(["constant","linear"],"constant"),stage_scope:field(["inherit","all","planner_only","refinement_only","intermediate_only","final_only","planner_and_intermediate"],"inherit"),
+    blocks:field("STRING","all"),budget:field(["independent","shared_with_asag"],"independent"),execution:field(["partitioned","partitioned_spark"],"partitioned")},
+    optional:{strength:field("FLOAT",0,{min:-8,max:8}),residual_parameterization:field(["gain","signed_coefficient"],"gain"),
+    residual_coefficient:field("FLOAT",0,{min:-8,max:8}),semantic_policy:["SEMANTIC_POLICY_V1",{forceInput:true}]}}}
+};
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM || undefined,args:["--no-sandbox"]});
+try {
+  const page=await browser.newPage();
+  const errors=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.on("console",m=>{if(m.type()==="error")console.error(m.text());});
+  page.setDefaultTimeout(4000);
+  await page.route("http://localhost/**",async route=>{
+    const file=new URL(route.request().url()).pathname.slice(1);
+    if(!file)return route.fulfill({contentType:"text/html",body:"<body></body>"});
+    return route.fulfill({contentType:"text/javascript",body:await readFile(new URL("../web/semantic/"+file,import.meta.url))});
+  });
+  await page.goto("http://localhost/");
+  await page.evaluate(async schema=>{
+    const {mount}=await import("/center.js");
+    const api=new EventTarget();
+    api.fetchApi=async()=>({json:async()=>schema});
+    const node={properties:{},addDOMWidget(n,t,root){root.style.width="640px";root.style.height="600px";document.body.append(root);return {};}};
+    const widget={value:"red, __wave__, red"};
+    const center=mount(node,widget,api,{change:(text,doc)=>{widget.value=text;window.latest={text,doc};window.writes=(window.writes||0)+1;},retry:()=>{}});
+    window.center=center;window.node=node;window.widget=widget;
+    await center.load(widget.value,null,"Local workflow");
+  }, process.argv[2]?JSON.parse(await readFile(process.argv[2],"utf8")):fixture);
+  const click=name=>page.getByRole("button",{name,exact:true}).click();
+  await click("Semantic mode");await page.getByRole("textbox",{name:"New group name"}).fill("identity");await click("+ Group");
+  assert.equal(await page.evaluate(()=>latest.doc.groups[0].name),"identity");
+  assert.equal(await page.locator(".editor-page").isVisible(),true);
+  assert.equal(await page.locator(".secondary-page").first().isVisible(),false);
+  assert.equal(await page.locator(".group-table").isVisible(),true);
+  await click("Settings");
+  assert.equal(await page.locator(".editor-page").isVisible(),false);
+  assert.equal(await page.getByText("Guidance defaults",{exact:true}).isVisible(),true);
+  await click("Prompt");
+  assert.equal(await page.locator(".prompt").isVisible(),true);
+  assert.equal(await page.getByRole("button",{name:"identity · 0"}).isVisible(),true);
+  const content=page.locator(".cm-content");
+  await content.focus();
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("Control+Shift+ArrowRight");
+  await click("Assign selection");
+  assert.equal(await page.evaluate(()=>latest.doc.anchors.length),1);
+  await click("Undo");assert.equal(await page.evaluate(()=>latest.doc.anchors.length),0);
+  await click("Redo");assert.equal(await page.evaluate(()=>latest.doc.anchors.length),1);
+  await content.focus();await page.keyboard.press("Control+Home");
+  await page.keyboard.insertText("😀 ");
+  assert.equal(await page.evaluate(()=>latest.doc.anchors[0].from),3);
+  await content.focus();
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  for(let i=0;i<3;i++)await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.type("__standing__");
+  assert.equal(await page.evaluate(()=>latest.text.slice(latest.doc.anchors[0].from,latest.doc.anchors[0].to)),"__standing__");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  for(let i=0;i<12;i++)await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.press("Control+c");
+  await page.keyboard.press("Control+End");
+  await page.keyboard.press("Control+v");
+  assert.equal(await page.evaluate(()=>latest.doc.anchors.length),2);
+  const beforeTrial=await page.evaluate(()=>writes);
+  await click("Solo / restore");
+  assert.equal(await page.evaluate(()=>writes),beforeTrial);
+  assert.equal(await page.evaluate(()=>node.__semanticTrial.include_inline),false);
+  await click("Solo / restore");
+  assert.equal(await page.evaluate(()=>node.__semanticTrial),null);
+  assert.equal(await page.evaluate(()=>writes),beforeTrial);
+  // The persisted line separator and offset remain unchanged after editing.
+  await page.evaluate(async()=>{
+    const d=structuredClone(latest.doc);
+    d.anchors=[{id:"crlf",group:d.groups[0].id,mode:"selected",from:6,to:9}];
+    await center.load("line\r\nred",d,"Saved");
+  });
+  await content.focus();await page.keyboard.press("Control+End");await page.keyboard.insertText("x");
+  assert.equal(await page.evaluate(()=>latest.text),"line\r\nredx");
+  assert.equal(await page.evaluate(()=>latest.text.slice(latest.doc.anchors[0].from,latest.doc.anchors[0].to)),"redx");
+  // Click either word in a comma-delimited phrase: one anchor, one toggle.
+  await page.evaluate(async()=>{
+    const d=structuredClone(latest.doc);
+    d.anchors=[];
+    await center.load("portrait,  soft natural light , __wave__, soft natural light",d,"Saved");
+  });
+  await click("identity · 0");
+  async function clickTextAt(offset) {
+    const point=await content.evaluate((el,i)=>{
+      const walker=document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+      let node;
+      while((node=walker.nextNode())) {
+        if(i<node.length) {
+          const range=document.createRange();range.setStart(node,i);range.setEnd(node,i+1);
+          const rect=range.getBoundingClientRect();
+          return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+        }
+        i-=node.length;
+      }
+      throw Error("Text position not rendered");
+    },offset);
+    await page.mouse.click(point.x,point.y);
+  }
+  const phrase="soft natural light", template="portrait,  soft natural light , __wave__, soft natural light";
+  const first=template.indexOf(phrase), last=template.lastIndexOf(phrase);
+  const anchors=()=>page.evaluate(()=>latest.doc.anchors.map(a=>[a.from,a.to,latest.text.slice(a.from,a.to)]));
+  await clickTextAt(first+2);
+  await page.waitForFunction(()=>latest.doc.anchors.length===1 && latest.text.startsWith("portrait"));
+  assert.deepEqual(await anchors(),[[first,first+phrase.length,phrase]]);
+  await clickTextAt(first+phrase.length-2);
+  await page.waitForFunction(()=>latest.doc.anchors.length===0);
+  await clickTextAt(last+6);
+  await page.waitForFunction(()=>latest.doc.anchors.length===1);
+  assert.deepEqual(await anchors(),[[last,last+phrase.length,phrase]]);
+  await clickTextAt(template.indexOf("__wave__")+3);
+  await page.waitForFunction(()=>latest.doc.anchors.length===2);
+  assert.deepEqual((await anchors())[1],[template.indexOf("__wave__"),template.indexOf("__wave__")+8,"__wave__"]);
+  await click("Edit");
+  await content.focus();
+  await page.keyboard.press("Control+Home");
+  for(let i=0;i<first;i++)await page.keyboard.press("ArrowRight");
+  for(let i=0;i<4;i++)await page.keyboard.press("Shift+ArrowRight");
+  await click("Assign selection");
+  assert.deepEqual((await anchors())[2],[first,first+4,"soft"]);
+  await page.evaluate(async()=>{
+    const {assignmentSpan}=await import("/center.js");
+    const cases=[
+      ["  soft light  , red",4, [2,12]],
+      ["portrait,  soft light  ,",16,[11,21]],
+      ["portrait,  ",11,null],
+      [",,",1,null],
+      ["single phrase",13,[0,13]],
+      ["😀 eyes, hair",3,[0,7]],
+    ];
+    for(const [text,point,expected] of cases)
+      if(JSON.stringify(assignmentSpan(text,point))!==JSON.stringify(expected))
+        throw Error("Unexpected phrase boundaries for "+JSON.stringify([text,point,expected,assignmentSpan(text,point)]));
+  });
+  // Exercise a realistic group count, with both primary editing surfaces visible.
+  await page.evaluate(async()=>{
+    const phrases=["character","standing","outfit","soft light","skin","eyes","fabric","sharp focus","natural colour"];
+    const names=["identity","action","body","lighting","skin","facial_detail","texture","clarity","color"];
+    const colors=["#76c9ff","#f6b95b","#92dd9e","#ed82ae","#b7a3ff","#61daca","#f8b5a0","#e8dc78","#91b7e8"];
+    const text=phrases.join(", ")+", photography, realistic";
+    const groups=names.map((name,i)=>({id:"g"+i,name,color:colors[i],enabled:true,overrides:{gain:4,stage:i<4?"planner_only":"refinement_only"}}));
+    const anchors=phrases.map((phrase,i)=>({id:"a"+i,group:"g"+i,mode:"selected",from:text.indexOf(phrase),to:text.indexOf(phrase)+phrase.length}));
+    await center.load(text,{version:1,id:"layout",groups,anchors,encoder:{},options:{mode:"selective_log_odds",gain:7}},"Saved");
+  });
+  assert.equal(await page.locator(".group-row:not(.group-head)").count(),9);
+  assert.equal(await page.locator(".prompt").isVisible(),true);
+  assert.equal(await page.locator(".secondary-page").first().isVisible(),false);
+  assert.equal(await page.locator(".prompt").evaluate(el=>el.clientHeight>=178),true);
+  assert.equal(await page.locator(".wildcard-bar").evaluate(el=>el.getBoundingClientRect().bottom<=el.closest(".dsm-semantic").getBoundingClientRect().bottom+1),true,"Wildcard controls must remain inside the default editor viewport");
+  await page.getByRole("button",{name:"action · 1",exact:true}).click();
+  assert.equal(await page.getByRole("button",{name:"Assign",exact:true}).getAttribute("aria-pressed"),"true");
+  assert.match(await page.locator(".assignment-hint").textContent(),/action/);
+  // Deselecting is UI-only; redraws and normal clicks must not reselect a group.
+  const beforeToggle=await page.evaluate(()=>({writes,doc:structuredClone(node.__semantic)}));
+  await click("action · 1");
+  assert.equal(await page.locator(".group-row.active").count(),0);
+  assert.equal(await page.locator(".group-select[aria-pressed=true]").count(),0);
+  assert.equal(await page.getByRole("button",{name:"Edit",exact:true}).getAttribute("aria-pressed"),"true");
+  assert.equal(await page.getByRole("button",{name:"Assign",exact:true}).isEnabled(),false);
+  assert.deepEqual(await page.evaluate(()=>({writes,doc:node.__semantic})),beforeToggle);
+  await clickTextAt(1);
+  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  assert.deepEqual(await page.evaluate(()=>({writes,doc:node.__semantic})),beforeToggle);
+  await content.focus();await page.keyboard.press("Control+End");await page.keyboard.insertText(", test");
+  assert.equal(await page.evaluate(()=>latest.text.endsWith(", test")),true);
+  assert.deepEqual(await page.evaluate(()=>latest.doc.anchors),beforeToggle.doc.anchors);
+  assert.equal(await page.locator(".group-row.active").count(),0);
+  await click("body · 1");
+  assert.equal(await page.getByRole("button",{name:"Assign",exact:true}).getAttribute("aria-pressed"),"true");
+  await click("action · 1");
+  assert.equal(await page.locator(".group-select[aria-pressed=true]").textContent(),"action · 1");
+  if(process.env.SEMANTIC_SCREENSHOT)await page.locator(".dsm-semantic").screenshot({path:process.env.SEMANTIC_SCREENSHOT});
+  const perf=await page.evaluate(async()=>{
+    const {editor,unit}=await import("/editor.js");
+    if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||
+       JSON.stringify(unit("red hair",1,6))!==JSON.stringify([0,8]))throw Error("Word boundary mapping failed");
+    const parent=document.createElement("div");document.body.append(parent);
+    const t="red __wave__ red ", group={name:"g",color:"#ffee44",enabled:true,id:"g",overrides:{}};
+    const d={id:"x",encoder:{},groups:[group],anchors:[{group:"g",id:"a",from:4,to:12,mode:"selected"}]};
+    let current;
+    const cm=editor(parent,t,d,(text,doc)=>current={text,doc},()=>{});
+    cm.insert(...unit(t,7),"__standing__");
+    const replaced=current.doc.anchors[0];
+    cm.undo();const restored=current.doc.anchors[0];cm.redo();
+    cm.insert(4,16,"");const deleted=current.doc.anchors.length;
+    cm.destroy();
+    d.anchors=Array.from({length:500},(_,i)=>({...d.anchors[0],id:String(i),from:i*t.length,to:i*t.length+3}));
+    const long=editor(parent,t.repeat(500),d,()=>{},()=>{});
+    const start=performance.now();
+    for(let i=0;i<50;i++)long.insert(0,0,"z");
+    const elapsed=performance.now()-start;
+    long.destroy();
+    return {elapsed,replaced,restored,deleted};
+  });
+  assert.equal(perf.replaced.to,16);assert.equal(perf.restored.to,12);assert.equal(perf.deleted,0);
+  assert.deepEqual(errors,[]);
+  console.log("50 synchronous transactions, 500 annotations, 8500 UTF-16 units (ms)",perf.elapsed);
+}finally{await browser.close();}

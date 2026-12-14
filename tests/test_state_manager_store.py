@@ -619,3 +619,80 @@ def test_prompt_document_write_rejects_invalid_descriptor_without_migrating(stor
         )
     assert store.snapshot() == first
     assert list(Path(store.path).parent.glob("state-library.json.v1-backup-*")) == []
+
+
+def test_timeline_writer_cannot_invalidate_semantic_anchors(store):
+    selected = make_character("Selected")
+    cid, pid = selected["id"], selected["prompts"][0]["id"]
+    initial = store.replace([selected], 0)
+    semantic = dict(version=1, id="doc", groups=[], anchors=[], encoder={}, options={})
+    saved = store.update_prompt_text_box(
+        cid, pid, "positive", "default", "red", initial["revision"], semantic_document=semantic)
+    descriptor = dict(schema_version=1, format="timeline", routing="logical_chunks",
+                      geometry=dict(chunks=2, chunk_seconds="5"))
+    with pytest.raises(InvalidStateLibrary, match="compatible semantic editor"):
+        store.update_prompt_document(cid, pid, "positive", "default", "blue", descriptor, saved["revision"])
+    assert store.snapshot() == saved
+    assert not list(Path(store.path).parent.glob(Path(store.path).name + ".v1-backup-*"))
+    receipt = store.update_prompt_document(cid, pid, "positive", "default", "red", descriptor, saved["revision"])
+    box = next(b for b in receipt["snapshot"]["characters"][0]["prompts"][0]["text_boxes"]
+               if b["role"] == "positive" and b["slot"] == "default")
+    assert box["semantic_document"] == semantic
+
+
+def test_semantic_write_validates_anchors_before_persisting(store):
+    selected = make_character("Selected")
+    cid, pid = selected["id"], selected["prompts"][0]["id"]
+    initial = store.replace([selected], 0)
+    semantic = dict(version=1, id="doc", encoder={}, options={}, groups=[
+        dict(id="g", name="color", enabled=True, color="#00ff00", overrides={})],
+        anchors=[dict(id="a", group="g", mode="selected", **{"from": 1, "to": 6})])
+    with pytest.raises(InvalidStateLibrary, match="UTF-16"):
+        store.update_prompt_text_box(cid, pid, "positive", "default", "😀 red", initial["revision"],
+                                     semantic_document=semantic)
+    assert store.snapshot() == initial
+    semantic["anchors"][0]["from"] = 3
+    saved = store.update_prompt_text_box(cid, pid, "positive", "custom", "😀 red", initial["revision"],
+                                         semantic_document=semantic)
+    replacement = json.loads(json.dumps(saved["characters"]))
+    replacement[0]["prompts"][0]["text_boxes"] = [
+        b for b in replacement[0]["prompts"][0]["text_boxes"] if b["slot"] != "custom"]
+    with pytest.raises(InvalidStateLibrary, match="removing its slot"):
+        store.replace(replacement, saved["revision"])
+    assert store.snapshot() == saved
+
+
+@pytest.mark.parametrize("entry", ["replace", "import_character", "merge_library", "migrate_legacy"])
+def test_bulk_entry_points_reject_malformed_semantic_documents(store, entry):
+    character = make_character()
+    character["prompts"][0]["text_boxes"][0]["semantic_document"] = dict(
+        version=1, id="doc", groups=[], encoder={}, options={},
+        anchors=[dict(id="a", group="missing", mode="selected", **{"from": 0, "to": 1})])
+    before = store.snapshot()
+    with pytest.raises(InvalidStateLibrary, match="unknown group"):
+        if entry == "replace":
+            store.replace([character], before["revision"])
+        elif entry == "import_character":
+            store.import_character(character)
+        elif entry == "merge_library":
+            store.merge_library([character])
+        else:
+            store.migrate_legacy({"version": 3, "characters": [character]})
+    assert store.snapshot() == before
+
+
+def test_compact_semantic_box_receipt_matches_persisted_slot(store):
+    selected, unrelated = make_character("Selected"), make_character("Unrelated")
+    cid, pid = selected["id"], selected["prompts"][0]["id"]
+    initial = store.replace([selected, unrelated], 0)
+    semantic = dict(version=1, id="doc", groups=[], anchors=[], encoder={}, options={})
+    receipt = store.update_prompt_text_box(cid, pid, "positive", "default", "red",
+                                           initial["revision"], semantic_document=semantic,
+                                           compact_receipt=True)
+    after = store.snapshot()
+    box = next(b for b in after["characters"][0]["prompts"][0]["text_boxes"]
+               if b["role"] == "positive" and b["slot"] == "default")
+    assert receipt == dict(kind="semantic_box_receipt_v1", previous_revision=1, revision=2,
+                           character_id=cid, prompt_id=pid, box=box,
+                           positive="red", negative=after["characters"][0]["prompts"][0]["negative"])
+    assert after["characters"][1] == initial["characters"][1]
