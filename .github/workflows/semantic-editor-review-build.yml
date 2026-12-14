@@ -1,0 +1,22 @@
+name: Build semantic editor review bundle
+on:
+  push:
+    branches: [mirror/semantic-editor-bundle]
+permissions:
+  contents: read
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build pinned editor
+        working-directory: tools/semantic-editor
+        run: npm ci && npm run build
+      - name: Print checksummed bundle for source publication
+        run: |
+          node --input-type=module -e 'import {readFileSync} from "node:fs"; import {createHash} from "node:crypto"; const b=readFileSync("web/semantic/editor.js"); console.log("BUNDLE_SHA256 "+createHash("sha256").update(b).digest("hex")); const x=b.toString("base64"); for(let i=0;i<x.length;i+=4000) console.log("BUNDLE_PART "+String(i/4000).padStart(6,"0")+" "+x.slice(i,i+4000));'

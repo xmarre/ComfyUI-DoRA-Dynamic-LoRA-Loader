@@ -8,15 +8,30 @@ const uid = () => crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(
 const wildcards = /__[\p{L}\p{M}\p{N}_.+*/\\-]+?__/gu;
 
 export function unit(text, from, to = from) {
+  const words = new Intl.Segmenter(undefined,{granularity:"word"}).segment(text);
+  if (from === to) {
+    // At the trailing boundary of a word, the caret may sit on whitespace or
+    // punctuation. Prefer the word immediately before that boundary.
+    const here = words.containing(from);
+    const before = from > 0 ? words.containing(from-1) : null;
+    const word = here?.isWordLike ? here : before?.isWordLike &&
+      before.index + before.segment.length === from ? before : null;
+    if (word) { from=word.index; to=word.index+word.segment.length; }
+  } else {
+    const first=words.containing(from), last=words.containing(to-1);
+    if(first?.isWordLike)from=first.index;
+    if(last?.isWordLike)to=last.index+last.segment.length;
+  }
   for (const m of text.matchAll(wildcards)) {
     const end = m.index + m[0].length;
-    if (from < end && to >= m.index && (to > m.index || from === to)) {
+    if ((from < end && to >= m.index && (to > m.index || from === to)) ||
+        (from===to && from===end)) {
       from = Math.min(from,m.index);
       to = Math.max(to,end);
     }
   }
   if (from === to) {
-    const part = new Intl.Segmenter(undefined,{granularity:"word"}).segment(text).containing(from);
+    const part = words.containing(from);
     if (!part?.isWordLike) return null;
     return [part.index,part.index+part.segment.length];
   }
@@ -105,6 +120,9 @@ export function editor(parent,text,initial,change,assign) {
     if (e.type==="cut") view.dispatch(view.state.replaceSelection(""));
     return true;
   }
+  // Only moves within this editor can carry stable annotation identities.
+  // Cross-editor and external drops keep the normal plain-text behaviour.
+  let dragging = null;
   const view=new EditorView({parent,state:EditorState.create({doc:text,extensions:[
     field,decorations,history(),keymap.of([...historyKeymap,...defaultKeymap]),EditorView.lineWrapping,
     invertedEffects.of(tr=>tr.docChanged || tr.effects.some(e=>e.is(replace))
@@ -114,6 +132,40 @@ export function editor(parent,text,initial,change,assign) {
     }),
     EditorView.domEventHandlers({
       copy,cut:copy,
+      dragstart(e,v) {
+        const {from,to,empty}=v.state.selection.main;
+        dragging=empty?null:{from,to,state:v.state};
+        return false;
+      },
+      dragend(){dragging=null;return false;},
+      drop(e,v) {
+        const drag=dragging;dragging=null;
+        if(!drag||drag.state.doc!==v.state.doc||!e.dataTransfer)return false;
+        const {from,to}=drag;
+        const point=v.posAtCoords({x:e.clientX,y:e.clientY});
+        if(point==null)return false;
+        const move=e.dataTransfer.dropEffect!=="copy" && !e.ctrlKey && !e.altKey;
+        const str=v.state.sliceDoc(from,to);
+        if(e.dataTransfer.getData("text/plain").replace(/\r\n?/g,"\n")!==str)return false;
+        e.preventDefault();
+        if(point>=from&&point<=to)return true;
+        const current=v.state.field(field);
+        const changes=move?[{from,to,insert:""},{from:point,to:point,insert:str}]
+          .sort((a,b)=>a.from-b.from):{from:point,to:point,insert:str};
+        const tr=v.state.update({changes});
+        const start=move&&point>to?point-(to-from):point;
+        const next=remap(current,tr);
+        const contained=current.anchors.filter(a=>a.from>=from&&a.to<=to);
+        if(move) {
+          const ids=new Set(contained.map(a=>a.id));
+          next.anchors=next.anchors.filter(a=>!ids.has(a.id));
+        }
+        next.anchors.push(...contained.map(a=>({...a,id:move?a.id:uid(),
+          from:start+a.from-from,to:start+a.to-from})));
+        v.dispatch({changes:tr.changes,selection:{anchor:start,head:start+str.length},
+          effects:replace.of(next),annotations:isolateHistory.of("full"),userEvent:"input.drop"});
+        return true;
+      },
       paste(e,v) {
         const raw=e.clipboardData?.getData(mime);
         if (!raw) return false;
