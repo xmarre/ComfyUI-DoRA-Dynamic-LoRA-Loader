@@ -6,6 +6,7 @@ import re
 from typing import Any, Callable, Dict, Optional
 
 from .state_manager_prompt_document import normalize_prompt_document
+from .state_manager_semantic_document import semantic_positions
 
 
 _LOG = logging.getLogger(__name__)
@@ -545,6 +546,86 @@ def _sidecar(
     )
 
 
+def _semantic_projections(text, doc, workflow, trial=None):
+    """Split the execution dependencies at queue time, before Comfy builds ancestor keys."""
+    positions = semantic_positions(text, doc)
+    if trial is not None:
+        if (not isinstance(trial, dict) or set(trial) != {"groups", "options", "include_inline"}
+                or not isinstance(trial["groups"], list) or not isinstance(trial["options"], dict)
+                or type(trial["include_inline"]) is not bool):
+            raise ValueError("Malformed temporary semantic policy")
+        groups = {}
+        for group in trial["groups"]:
+            if (not isinstance(group, dict) or set(group) != {"id", "enabled", "overrides"}
+                    or not isinstance(group["id"], str) or group["id"] in groups):
+                raise ValueError("Malformed temporary semantic group")
+            groups[group["id"]] = group
+        if set(groups) != {group["id"] for group in doc["groups"]}:
+            raise ValueError("Temporary policy belongs to another semantic document")
+        doc = {**doc, "groups": [{**group, **groups[group["id"]]} for group in doc["groups"]],
+               "options": trial["options"], "include_inline": trial["include_inline"]}
+        semantic_positions(text, doc)
+    targets = {group["id"]: [] for group in doc["groups"]}
+    for anchor in doc["anchors"]:
+        target = {"mode": anchor["mode"]}
+        if "phrase" in anchor:
+            target["phrase"] = anchor["phrase"]
+        else:
+            a, b = anchor["from"], anchor["to"]
+            target.update(start=positions[a], end=positions[b])
+        targets[anchor["group"]].append(target)
+    selection = dict(version=1, kind="selection", template=text, options=doc["encoder"], groups=[])
+    policy = dict(version=1, kind="policy", selection=selection, groups=[],
+                  include_inline=doc.get("include_inline", True), options={**doc["options"], **workflow})
+    for group in doc["groups"]:
+        if targets[group["id"]]:
+            selection["groups"].append(dict(name=group["name"], targets=targets[group["id"]]))
+            policy["groups"].append({key: group[key] for key in ("name", "enabled", "overrides")})
+    return tuple(json.dumps(item, sort_keys=True, allow_nan=False) for item in (selection, policy))
+
+
+def _freeze_semantic_inputs(prompt, managed):
+    consumers = {}
+    for node in prompt.values():
+        inputs = _inputs(node) or {}
+        for key, slot in (("semantic_selection", 1), ("semantic_policy", 2)):
+            source, output = _link(inputs.get(key))
+            if output == slot and (prompt.get(source) or {}).get("class_type") in _TEXT_BOX_CLASSES:
+                consumers.setdefault(source, []).append((inputs, key, slot))
+    for node_id, node in prompt.items():
+        if node.get("class_type") not in _TEXT_BOX_CLASSES:
+            continue
+        inputs = _inputs(node)
+        if not inputs or ("semantic_snapshot" not in inputs and node_id not in consumers):
+            continue
+        submitted = json.loads(inputs.get("semantic_snapshot", "{}"))
+        info = managed.get(str(node_id))
+        if "state_control" in inputs:
+            if info is None:
+                raise ValueError("Cannot verify managed Text Box ownership")
+            snapshot = info["snapshot"]
+            if "user" in submitted and submitted["user"] != info["library_user_id"]:
+                raise ValueError("State Manager user changed after queue preparation. Reload and retry.")
+            box = _box_from_payload(snapshot["payload"], info["role"], info["slot"])
+            doc = (box or {}).get("semantic_document")
+            if "expected_box" in submitted:
+                if box is None or submitted["expected_box"] != {"text": box.get("text", ""), "semantic_document": doc}:
+                    raise ValueError("Semantic Text Box changed after queue preparation. Reload and retry.")
+            elif "revision" in submitted and submitted["revision"] != snapshot["library_revision"]:
+                raise ValueError("State Manager changed after queue preparation. Reload and retry.")
+            if node_id in consumers:
+                # Text and policy now refer to one immutable store read. Do not retain
+                # unrelated manager settings and revisions in the text encoder key.
+                del inputs["state_control"]
+        else:
+            doc = submitted.get("document")
+        inputs.pop("semantic_snapshot", None)
+        if node_id in consumers:
+            parts = _semantic_projections(inputs["text"], doc, submitted.get("workflow", {}), submitted.get("trial_policy"))
+            for dest, key, index in consumers[node_id]:
+                dest[key] = parts[index - 1]
+
+
 def materialize_state_manager_impact_prompts(
     json_data: Any,
     *,
@@ -727,6 +808,7 @@ def materialize_state_manager_impact_prompts(
             "role": role,
             "slot": slot,
             "selection_source": context["selection_source"],
+            "library_user_id": context["library_user_id"],
         }
 
         frontend_contract_version, frontend_contract_revision = _queued_frontend_contract(
@@ -830,6 +912,7 @@ def materialize_state_manager_impact_prompts(
             impact_changed,
         )
 
+    _freeze_semantic_inputs(prompt, managed)
     if not ordering_verified:
         return changed
 
@@ -984,8 +1067,28 @@ def register_prompt_bridge(
                 ordering_verified=request_ordering_verified,
             )
             return working
-        except Exception:
-            _LOG.exception("[State Manager] backend prompt bridge failed; leaving submitted prompt unchanged.")
+        except Exception as exc:
+            # ComfyUI's handler API catches exceptions and may execute independent
+            # valid output branches. Replace a failed semantic request with one
+            # validation-only output so no branch of that request can execute.
+            prompt = json_data.get("prompt", {})
+            semantic_ids = {str(node_id) for node_id, node in prompt.items()
+                            if node.get("class_type") in _TEXT_BOX_CLASSES
+                            and "semantic_snapshot" in node.get("inputs", {})}
+            for node in prompt.values():
+                for value in (node.get("inputs") or {}).values():
+                    source, slot = _link(value)
+                    if slot in (1, 2) and (prompt.get(source) or {}).get("class_type") in _TEXT_BOX_CLASSES:
+                        semantic_ids.add(source)
+            _LOG.exception("[State Manager] backend prompt bridge failed.")
+            if semantic_ids:
+                node_id = sorted(semantic_ids)[0]
+                rejected = dict(json_data)
+                rejected["prompt"] = {node_id: {"class_type": "State Manager Semantic Queue Rejected",
+                    "inputs": {"reason": str(exc)}, "_meta": {"title": "State Manager semantic queue rejected"}}}
+                if "partial_execution_targets" in rejected:
+                    rejected["partial_execution_targets"] = [node_id]
+                return rejected
             return json_data
 
     previous = getattr(server, marker, None)
