@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import {readFile} from "node:fs/promises";
+import test from "node:test";
+
+async function fixture() {
+  const app = {registerExtension(){},graph:{_nodes:[],links:{}}};
+  let revision=10;
+  const calls=[];
+  const state={version:3,characters:[{id:"c",name:"C",prompts:["a","b"].map(id=>({
+    id,name:id,positive:id,text_boxes:[{role:"positive",slot:"default",text:id}]
+  }))}]};
+  const api={async fetchApi(path,opts){
+    if (!path.includes("/semantic-box"))return {ok:true,json:async()=>({})};
+    const body=JSON.parse(opts.body);
+    const id=path.split("/").at(-2);
+    calls.push({body,id});
+    await api.pause;
+    if (api.fail)return {ok:false,status:409,json:async()=>({error:"conflicting edit"})};
+    assert.equal(body.expected_revision,revision);
+    const prompt=state.characters[0].prompts.find(p=>p.id===id);
+    prompt.positive=body.text;
+    Object.assign(prompt.text_boxes[0],{text:body.text,semantic_document:body.semantic_document});
+    return {ok:true,json:async()=>({...structuredClone(state),revision:++revision,user_id:"default"})};
+  }};
+  let source=await readFile(new URL("../web/dora_state_manager.js",import.meta.url),"utf8");
+  source=source.replace(/^import .*$/gm,"");
+  const h=Function("app","api","requestAnimationFrame",source+
+    "\nreturn {stateLibraryClient,editBox,restoreBox,prepareStateManagerQueuePayload,flushBoxes};")(app,api,()=>1);
+  h.stateLibraryClient.state=structuredClone(state);
+  h.stateLibraryClient.revision=revision;
+  const w=(name,value)=>({name,value});
+  const manager={id:1,type:"State Manager",comfyClass:"State Manager",__dsm:{state:structuredClone(state),uiState:{}},
+    widgets:[w("selected_character_id","c"),w("selected_prompt_id","a")],outputs:[{name:"state_control",links:[10]}]};
+  const n={id:2,type:"State Manager Text Box",properties:{},inputs:[{name:"state_control",link:10}],
+    widgets:[w("role","positive"),w("state_slot","default"),w("text","a")],getInputNode:()=>manager,
+    __center:{status(s){n.status=s;},invalid:()=>false,load(t,d,s){n.__semantic=d;n.status=s;}}};
+  app.graph={_nodes:[manager,n],getNodeById:()=>n,links:{10:{target_id:2,target_slot:0}}};
+  n.graph=manager.graph=app.graph;
+  h.stateLibraryClient.nodes.add(manager);
+  const select=id=>{manager.widgets[1].value=id;h.restoreBox(n,manager);};
+  select("a");
+  async function queue(){
+    const payload={output:{1:{inputs:{}},2:{inputs:{text:"old",role:"positive",state_slot:"default",state_control:["1",7]}}}};
+    await h.prepareStateManagerQueuePayload(payload,0,1);
+    return payload.output[2].inputs;
+  }
+  return {api,calls,select,queue,n,edit:(...args)=>h.editBox(n,...args),flush:h.flushBoxes};
+}
+
+test("debounce coalesces, immediate queue waits, later edits cannot mutate a job",async()=>{
+  const {calls,queue,edit,n}=await fixture();
+  for(let i=0;i<100;i++)edit("edited",{version:1,id:"d",gain:i});
+  const first=await queue();
+  assert.equal(first.text,"edited");
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].body.semantic_document.gain,99);
+  assert.equal(n.status,"Saved");
+  edit("",null);
+  assert.equal((await queue()).text,"");
+  assert.equal(first.text,"edited");
+  assert.equal(JSON.parse(first.semantic_snapshot).revision,11);
+});
+
+test("in-flight edits stay bound to A when switching to B",async()=>{
+  const {api,calls,select,edit,flush,n}=await fixture();
+  let release;
+  api.pause=new Promise(resolve=>release=resolve);
+  edit("old");
+  const pending=flush();
+  await new Promise(resolve=>setTimeout(resolve,5));
+  edit("new");
+  select("b");edit("another");
+  release();await pending;
+  assert.deepEqual(calls.filter(c=>c.id==="a").map(c=>c.body.text),["old","new"]);
+  assert.deepEqual(calls.filter(c=>c.id==="b").map(c=>c.body.text),["another"]);
+  assert.equal(n.widgets[2].value,"another");
+  select("a");assert.equal(n.widgets[2].value,"new");
+});
+
+test("an overlapping revision blocks submission and retains the draft",async()=>{
+  const {api,queue,select,edit,n}=await fixture();
+  api.fail=true;edit("local");
+  await assert.rejects(queue(),/Conflict/);
+  select("b");select("a");
+  assert.equal(n.widgets[2].value,"local");
+  assert.match(n.status,/Conflict/);
+});
+
+test("migration keeps explicit gains, filters, stages and dynamic expansion literals",async()=>{
+  const {migrate}=await import("../web/semantic/center.js");
+  const source={version:1,id:"d",groups:[],anchors:[],encoder:{occurrences:"all",inline_weights:false},options:{gain:1}};
+  const doc=migrate(source,"red, __wave__", {targets:"color: red\npose: __wave__ | waving",occurrences:"first",inline_weights:true},
+    {gain:7,groups:"pose",group_gains:"pose=4",group_overrides:"pose: stage=planner_only sigma_end=0.2"});
+  assert.equal(doc.groups[0].enabled,false);
+  assert.deepEqual(doc.groups[1].overrides,{gain:4,stage:"planner_only",sigma_end:.2});
+  assert.equal(doc.options.gain,7);
+  assert.equal(doc.encoder.inline_weights,true);
+  assert.equal(doc.anchors[2].phrase,"waving");
+  assert.equal(doc.anchors[1].mode,"first");
+  assert.equal(doc.anchors[1].from,5);
+  assert.equal(source.groups.length,0);
+});

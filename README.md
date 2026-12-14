@@ -801,3 +801,7 @@ The `DORA_STATE` payload contains the selected character identity, selected prom
 For eligible queues, the backend freezes the selected library state once and projects the consumed loader slot into the queued loader input. Unchanged adapter configurations can reuse ComfyUI's cached MODEL/CLIP outputs after prompt-only edits without retaining a separate model cache. Adapter changes, upstream model changes and supported file metadata changes still participate in invalidation. The bridge preserves graph links when it cannot safely resolve the loader state at queue time, including linked slot selectors. Resubmitted materialized API prompts with valid source links refresh those projections from the current library; unmarked literal overrides remain literal.
 
 Cache reuse depends on ComfyUI's output cache retaining the result. Equivalent but differently stored settings and unrelated slot-name changes when the requested slot is missing may still invalidate the cache. Adapter-file detection uses canonical path and filesystem metadata, not content hashing.
+
+### Semantic prompt authoring
+
+The [State Text Box guide](docs/SEMANTIC_CENTER.md) covers automatic preset saves, semantic groups, wildcard replacement, migration, workflow profiles and recovery.
