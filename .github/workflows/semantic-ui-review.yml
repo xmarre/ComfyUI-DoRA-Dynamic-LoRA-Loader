@@ -1,0 +1,25 @@
+name: Focused semantic editor UI review
+on:
+  push:
+    branches: [mirror/semantic-center-ui-checks]
+permissions:
+  contents: read
+jobs:
+  browser:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - run: npm install --no-save --package-lock=false playwright@1.51.1
+      - run: npx playwright install --with-deps chromium
+      - run: node tests/semantic_browser.mjs
+        env:
+          SEMANTIC_SCREENSHOT: /tmp/semantic-ui.png
+      - name: Capture actual editor screenshot
+        run: |
+          node -e 'const s=require("fs").readFileSync("/tmp/semantic-ui.png").toString("base64");for(let i=0;i<s.length;i+=4000) console.log("SCREEN_PART "+String(i/4000).padStart(6,"0")+" "+s.slice(i,i+4000));'
