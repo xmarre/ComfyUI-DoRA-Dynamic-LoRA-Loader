@@ -39,6 +39,9 @@ jobs:
             node --check "${file}"
           done < <(find web -type f -name '*.js' -print0)
 
+      - name: Check semantic persistence and migration
+        run: node --test tests/test_semantic_persistence.mjs
+
       - name: Run frontend regression tests
         run: node --test tests/test_frontend_state_persistence.mjs tests/test_frontend_widget_compatibility.mjs tests/test_state_manager_frontend.mjs tests/test_state_manager_seed_frontend.mjs tests/test_state_manager_distribution_safe_frontend.mjs
 
