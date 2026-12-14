@@ -12,8 +12,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
     from .state_manager_prompt_document import normalize_prompt_document
+    from .state_manager_semantic_document import semantic_positions
 except ImportError:  # pragma: no cover
     from state_manager_prompt_document import normalize_prompt_document
+    from state_manager_semantic_document import semantic_positions
 
 
 LOGGER = logging.getLogger(__name__)
@@ -137,7 +139,8 @@ class StateLibraryStore:
             "migrations": [],
         }
 
-    def _normalize_characters(self, characters: Any, *, require_uuids: bool) -> List[Dict[str, Any]]:
+    def _normalize_characters(self, characters: Any, *, require_uuids: bool,
+                              validate_semantics: bool = True) -> List[Dict[str, Any]]:
         if not isinstance(characters, list):
             raise InvalidStateLibrary("The State Manager library must contain a character list.")
         if not characters:
@@ -158,6 +161,15 @@ class StateLibraryStore:
                 if not isinstance(boxes, list):
                     continue
                 for box in boxes:
+                    if isinstance(box, dict) and "semantic_document" in box:
+                        semantic = box["semantic_document"]
+                        if not isinstance(semantic, dict) or type(semantic.get("version")) is not int:
+                            raise InvalidStateLibrary("Malformed semantic document")
+                        if validate_semantics and semantic["version"] == 1:
+                            try:
+                                semantic_positions(str(box.get("text", box.get("value", box.get("prompt", ""))) or ""), semantic)
+                            except (TypeError, ValueError) as exc:
+                                raise InvalidStateLibrary(str(exc)) from exc
                     if not isinstance(box, dict) or "prompt_document" not in box:
                         continue
                     if box.get("prompt_document") is None:
@@ -196,6 +208,14 @@ class StateLibraryStore:
                     raise InvalidStateLibrary("Persistent prompt IDs must be globally unique.")
                 prompt_ids.add(prompt_id)
                 _validate_image_reference(prompt.get("reference_image", {}))
+                if validate_semantics:
+                    for box in prompt.get("text_boxes", []):
+                        semantic = box.get("semantic_document")
+                        if isinstance(semantic, dict) and semantic.get("version") == 1:
+                            try:
+                                semantic_positions(box["text"], semantic)
+                            except (TypeError, ValueError) as exc:
+                                raise InvalidStateLibrary(str(exc)) from exc
         return result
 
     def _normalize_document(self, raw: Any) -> Dict[str, Any]:
@@ -241,7 +261,7 @@ class StateLibraryStore:
         return {
             "version": int(version),
             "revision": revision,
-            "characters": self._normalize_characters(raw.get("characters"), require_uuids=True),
+            "characters": self._normalize_characters(raw.get("characters"), require_uuids=True, validate_semantics=False),
             "migrations": normalized_migrations,
         }
 
@@ -393,6 +413,14 @@ class StateLibraryStore:
                 raise StateLibraryRevisionConflict(self._public(document))
             existing_documents = self._prompt_documents_by_identity(document["characters"])
             normalized_characters = self._normalize_characters(characters, require_uuids=True)
+            def semantic_boxes(items):
+                return {(c["id"], p["id"], b["role"], b["slot"]): (b["text"], b.get("semantic_document"))
+                        for c in items for p in c.get("prompts", []) for b in p.get("text_boxes", [])}
+            after = semantic_boxes(normalized_characters)
+            retained_prompts = {(c["id"], p["id"]) for c in normalized_characters for p in c.get("prompts", [])}
+            for key, pair in semantic_boxes(document["characters"]).items():
+                if pair[1] is not None and key[:2] in retained_prompts and after.get(key) != pair:
+                    raise InvalidStateLibrary("Save the semantic Text Box before changing other preset settings or removing its slot.")
             replacement_documents = self._prompt_documents_by_identity(normalized_characters)
             missing = [key for key, value in existing_documents.items() if replacement_documents.get(key) != value]
             if missing:
@@ -486,11 +514,8 @@ class StateLibraryStore:
     ) -> Dict[str, Any]:
         if not isinstance(legacy_state, dict) or not isinstance(legacy_state.get("characters"), list):
             raise InvalidStateLibrary("Legacy State Manager data is malformed.")
+        normalized_characters = self._normalize_characters(legacy_state["characters"], require_uuids=False)
         normalized = self._normalize_state(legacy_state)
-        normalized_characters = self._normalize_characters(
-            normalized.get("characters"),
-            require_uuids=False,
-        )
         normalized = {**normalized, "characters": normalized_characters}
         fingerprint = hashlib.sha256(_canonical(normalized).encode("utf-8")).hexdigest()
         with self._lock:
@@ -591,6 +616,8 @@ class StateLibraryStore:
         text: Any,
         expected_revision: Any,
         label: Any = "",
+        semantic_document: Any = ...,
+        compact_receipt: bool = False,
     ) -> Dict[str, Any]:
         """Atomically update one persistent prompt text box.
 
@@ -603,6 +630,11 @@ class StateLibraryStore:
         slot = str(slot or "default").strip() or "default"
         value = str(text or "")
         label = str(label or "").strip()
+        if semantic_document is not ... and semantic_document is not None:
+            try:
+                semantic_positions(value, semantic_document)
+            except (TypeError, ValueError) as exc:
+                raise InvalidStateLibrary(str(exc)) from exc
 
         with self._lock:
             document = self._load_unlocked()
@@ -656,23 +688,54 @@ class StateLibraryStore:
                 }
                 boxes.append(target)
             else:
+                existing = target.get("semantic_document")
+                if existing and ((existing.get("version") != 1 and
+                                  not (semantic_document is None and target.get("text") == value)) or
+                                 (semantic_document is ... and target.get("text") != value)):
+                    raise InvalidStateLibrary("Use a compatible semantic editor to update this Text Box.")
                 target["text"] = value
                 if label:
                     target["label"] = label
 
+            if semantic_document is not ...:
+                if semantic_document is None:
+                    target.pop("semantic_document", None)
+                elif isinstance(semantic_document, dict) and semantic_document.get("version") == 1:
+                    target["semantic_document"] = _json_copy(semantic_document)
+                else:
+                    raise InvalidStateLibrary("Unsupported semantic document version")
             if role == "positive" and slot == "default":
                 prompt["positive"] = value
             elif role == "negative" and slot == "default":
                 prompt["negative"] = value
 
-            # Re-run the normal schema normalizer so mirrors, IDs and validation
-            # stay identical to every other persistent-library write path.
-            document["characters"] = self._normalize_characters(
-                document["characters"],
-                require_uuids=True,
-            )
+            # The loaded library already passed global ID validation. Only
+            # this character can change in a narrow write. Preserve the normal
+            # schema normalization and mirror semantics for that character.
+            if compact_receipt:
+                normalized = self._normalize_characters([character], require_uuids=True,
+                                                        validate_semantics=False)[0]
+                normalized_prompt = next(p for p in normalized["prompts"] if p["id"] == prompt_id)
+                normalized_box = next((b for b in normalized_prompt["text_boxes"]
+                                       if b["role"] == role and b["slot"] == slot), None)
+                if normalized_box is None:
+                    raise InvalidStateLibrary("Text Box identity changed during normalization.")
+                if normalized_box["text"] != value or (
+                        semantic_document is not ... and normalized_box.get("semantic_document") != semantic_document):
+                    raise InvalidStateLibrary("Text Box content changed during normalization.")
+                document["characters"][document["characters"].index(character)] = normalized
+            else:
+                document["characters"] = self._normalize_characters(
+                    document["characters"], require_uuids=True, validate_semantics=False)
+            previous = document["revision"]
             document["revision"] += 1
             self._write_unlocked(document)
+            if compact_receipt:
+                return _json_copy({"kind": "semantic_box_receipt_v1", "previous_revision": previous,
+                                   "revision": document["revision"], "character_id": character_id,
+                                   "prompt_id": prompt_id, "box": normalized_box,
+                                   "positive": normalized_prompt["positive"],
+                                   "negative": normalized_prompt["negative"]})
             return self._public(document)
 
     def update_prompt_document(
@@ -715,6 +778,15 @@ class StateLibraryStore:
                 raise StatePresetNotFound("Selected prompt preset is not available locally for this character. Select or create a prompt.")
 
             migrating = int(document.get("version", self.LEGACY_VERSION)) == self.LEGACY_VERSION
+            # A timeline writer has no semantic range mapping. Reject a text
+            # change before creating a migration backup or modifying the box.
+            for existing_box in prompt.get("text_boxes", []):
+                if (isinstance(existing_box, dict)
+                        and existing_box.get("role") == role
+                        and existing_box.get("slot", "default") == slot
+                        and existing_box.get("semantic_document") is not None
+                        and existing_box.get("text") != value):
+                    raise InvalidStateLibrary("Use a compatible semantic editor to update this Text Box.")
             backup = self._backup_v1_unlocked(document) if migrating else None
 
             boxes = prompt.get("text_boxes")
@@ -745,7 +817,7 @@ class StateLibraryStore:
                 prompt["negative"] = value
 
             document["version"] = self.VERSION
-            document["characters"] = self._normalize_characters(document["characters"], require_uuids=True)
+            document["characters"] = self._normalize_characters(document["characters"], require_uuids=True, validate_semantics=False)
             document["revision"] += 1
             self._write_unlocked(document)
             persisted = self._prompt_documents_by_identity(document["characters"]).get((character_id, prompt_id, role, slot))
