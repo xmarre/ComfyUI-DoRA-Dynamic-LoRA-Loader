@@ -697,6 +697,8 @@ def _normalize_manager_text_box(raw: Any, index: int = 0) -> Optional[Dict[str, 
         "label": str(src.get("label", src.get("name", f"{role} {slot}")) or f"{role} {slot}").strip() or f"{role} {slot}",
         "text": str(src.get("text", src.get("value", src.get("prompt", ""))) or ""),
     }
+    if "semantic_document" in src:
+        result["semantic_document"] = src["semantic_document"]
     if "prompt_document" in src:
         try:
             result["prompt_document"] = normalize_prompt_document(
@@ -6210,16 +6212,17 @@ class StateManagerTextBox:
             },
             "optional": {
                 "state_control": ("STATE_MANAGER_CONTROL",),
+                "semantic_snapshot": ("STRING", {"forceInput": True}),
             },
         }
 
-    RETURN_TYPES = ("STRING",)
-    RETURN_NAMES = ("text",)
+    RETURN_TYPES = ("STRING", "SEMANTIC_SELECTION_V1", "SEMANTIC_POLICY_V1")
+    RETURN_NAMES = ("text", "semantic_selection", "semantic_policy")
     FUNCTION = "emit"
     CATEGORY = "state managers"
 
     @classmethod
-    def IS_CHANGED(cls, role: Any, text: Any = "", state_slot: Any = "default", state_control: Any = None):
+    def IS_CHANGED(cls, role: Any, text: Any = "", state_slot: Any = "default", state_control: Any = None, semantic_snapshot=None):
         state_payload = _normalize_runtime_dora_state_payload(state_control)
         controlled_text = _state_payload_text_for_box(state_payload, role, state_slot)
         effective_text = str(controlled_text if controlled_text is not None else (text or ""))
@@ -6235,7 +6238,7 @@ class StateManagerTextBox:
             sort_keys=True,
         )
 
-    def emit(self, role: Any, text: Any = "", state_slot: Any = "default", state_control: Any = None):
+    def emit(self, role: Any, text: Any = "", state_slot: Any = "default", state_control: Any = None, semantic_snapshot=None):
         state_payload = _normalize_runtime_dora_state_payload(state_control)
         controlled_text = _state_payload_text_for_box(state_payload, role, state_slot)
         source = "controlled" if controlled_text is not None else "local"
@@ -6251,7 +6254,11 @@ class StateManagerTextBox:
             timeline,
             digest,
         )
-        return (effective_text,)
+        if semantic_snapshot is not None:
+            raise ValueError(semantic_snapshot if str(semantic_snapshot).startswith("State Manager queue failed:")
+                             else "Text Box snapshot was not verified. Update the State Manager queue bridge.")
+        # Direct semantic links are materialized before validation by the queue bridge.
+        return effective_text, "Unverified selection", "Unverified policy"
 
 
 class StateManagerSeed:
