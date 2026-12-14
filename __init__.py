@@ -5,6 +5,7 @@ from .nodes import (
     StateManager,
     StateManagerSeed,
     StateManagerTextBox,
+    StateManagerSemanticQueueRejected,
     _normalize_state_manager_state,
     _state_manager_default_state,
     _resolve_dora_state_payload,
@@ -74,6 +75,7 @@ NODE_CLASS_MAPPINGS = {
     "DoRA Power LoRA Loader": RuntimeBypassDoraPowerLoraLoader,
     "State Manager": StateManager,
     "State Manager Text Box": StateManagerTextBox,
+    "State Manager Semantic Queue Rejected": StateManagerSemanticQueueRejected,
     "State Manager Seed": StateManagerSeed,
     # Backward-compatible alias for workflows made with the earlier patch.
     "DoRA State Manager": DoraStateManager,

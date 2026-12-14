@@ -168,6 +168,7 @@ def register_routes(
         except Exception as exc:
             return error_response(exc)
 
+    @routes.put("/dora_dynamic_lora/state-library/characters/{character_id}/prompts/{prompt_id}/semantic-box")
     @routes.put("/dora_dynamic_lora/state-library/characters/{character_id}/prompts/{prompt_id}/text-box")
     async def state_manager_update_prompt_text_box(request):
         try:
@@ -176,6 +177,8 @@ def register_routes(
             if not isinstance(payload, dict):
                 raise InvalidStateLibrary("The State Manager managed-text request is malformed.")
 
+            if payload.get("expected_user", user_id) != user_id:
+                raise InvalidStateLibrary("State Manager user changed. Reload the selected library.")
             character_id = request.match_info["character_id"]
             prompt_id = request.match_info["prompt_id"]
             role = str(payload.get("role", "positive") or "positive")
@@ -203,6 +206,8 @@ def register_routes(
                 text,
                 payload.get("expected_revision"),
                 label,
+                **({"semantic_document": payload["semantic_document"]} if "semantic_document" in payload else {}),
+                compact_receipt=(payload.get("receipt") == "semantic_box_v1" and "semantic_document" in payload),
             )
 
             LOGGER.info(
