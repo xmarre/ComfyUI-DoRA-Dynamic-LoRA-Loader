@@ -158,6 +158,10 @@ class StateLibraryStore:
                 if not isinstance(boxes, list):
                     continue
                 for box in boxes:
+                    if isinstance(box, dict) and "semantic_document" in box:
+                        semantic = box["semantic_document"]
+                        if not isinstance(semantic, dict) or not isinstance(semantic.get("version"), int):
+                            raise InvalidStateLibrary("Malformed semantic document")
                     if not isinstance(box, dict) or "prompt_document" not in box:
                         continue
                     if box.get("prompt_document") is None:
@@ -393,6 +397,13 @@ class StateLibraryStore:
                 raise StateLibraryRevisionConflict(self._public(document))
             existing_documents = self._prompt_documents_by_identity(document["characters"])
             normalized_characters = self._normalize_characters(characters, require_uuids=True)
+            def semantic_boxes(items):
+                return {(c["id"], p["id"], b["role"], b["slot"]): (b["text"], b.get("semantic_document"))
+                        for c in items for p in c.get("prompts", []) for b in p.get("text_boxes", [])}
+            after = semantic_boxes(normalized_characters)
+            for key, pair in semantic_boxes(document["characters"]).items():
+                if pair[1] is not None and key in after and after[key] != pair:
+                    raise InvalidStateLibrary("Save the semantic Text Box before changing other preset settings.")
             replacement_documents = self._prompt_documents_by_identity(normalized_characters)
             missing = [key for key, value in existing_documents.items() if replacement_documents.get(key) != value]
             if missing:
@@ -591,6 +602,7 @@ class StateLibraryStore:
         text: Any,
         expected_revision: Any,
         label: Any = "",
+        semantic_document: Any = ...,
     ) -> Dict[str, Any]:
         """Atomically update one persistent prompt text box.
 
@@ -656,10 +668,21 @@ class StateLibraryStore:
                 }
                 boxes.append(target)
             else:
+                existing = target.get("semantic_document")
+                if existing and (existing.get("version") != 1 or
+                                 (semantic_document is ... and target.get("text") != value)):
+                    raise InvalidStateLibrary("Use a compatible semantic editor to update this Text Box.")
                 target["text"] = value
                 if label:
                     target["label"] = label
 
+            if semantic_document is not ...:
+                if semantic_document is None:
+                    target.pop("semantic_document", None)
+                elif isinstance(semantic_document, dict) and semantic_document.get("version") == 1:
+                    target["semantic_document"] = _json_copy(semantic_document)
+                else:
+                    raise InvalidStateLibrary("Unsupported semantic document version")
             if role == "positive" and slot == "default":
                 prompt["positive"] = value
             elif role == "negative" and slot == "default":

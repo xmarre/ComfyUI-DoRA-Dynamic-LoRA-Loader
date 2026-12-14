@@ -561,6 +561,7 @@ function normalizeTextBox(raw, index = 0) {
     label: String(src.label ?? src.name ?? `${role} ${slot}`).trim() || `${role} ${slot}`,
     text: String(src.text ?? src.value ?? src.prompt ?? ""),
   };
+  if (src.semantic_document) result.semantic_document = structuredCloneCompat(src.semantic_document);
   if (Object.prototype.hasOwnProperty.call(src, "prompt_document")) {
     try {
       result.prompt_document = normalizePromptDocument(src.prompt_document, { preserveFuture: true });
@@ -1264,6 +1265,7 @@ function refreshNodeFromLibrary(node, { status = "" } = {}) {
     node.__dsm?.uiState || widgetValue(widgets.uiStateWidget, serializeWorkflowUiState(defaultUiState()))
   );
   cacheRenderableState(node, state, status ? { ...uiState, status } : uiState);
+  restoreManagerBoxes(node);
   scheduleRender(node);
 }
 
@@ -1414,6 +1416,164 @@ async function flushPendingLibraryWrites() {
   }
 }
 
+// Drafts belong to persistent identities. A delayed request never resolves a live selection.
+const boxDrafts = new Map();
+let boxTimer, boxWrite;
+function boxOwner(node, manager = node.getInputNode?.(node.inputs?.findIndex(i => i.name === "state_control"))) {
+  if (!isStateManagerNode(manager)) return null;
+  const w = getWidgets(manager);
+  const c = widgetValue(w.characterWidget, ""), p = widgetValue(w.promptWidget, "");
+  const role = getStateTextRole(node), slot = getStateTextSlot(node, role);
+  const user = stateLibraryClient.userId;
+  return { manager, c, p, role, slot, user, key: JSON.stringify([user,c,p,role,slot]) };
+}
+
+function storedBox(owner, snapshot = stateLibraryClient.state) {
+  const prompt = snapshot.characters.find(c => c.id === owner.c)?.prompts.find(p => p.id === owner.p);
+  if (!prompt) throw new Error("Select an existing persistent character and prompt before editing.");
+  return findPromptTextBox(prompt, owner.role, owner.slot, {allowRoleFallback:false});
+}
+
+function boxValue(box) {
+  return {text: box?.text ?? "", semantic_document: box?.semantic_document ?? null};
+}
+
+function restoreBox(node, manager, force = false) {
+  if (!node.__center) return;
+  const owner = boxOwner(node, manager);
+  if (!owner) {
+    if (!node.inputs?.some(i => i.name === "state_control" && i.link != null)) {
+      node.__boxKey = null;
+      node.__center.load(extractTextFromNode(node), node.properties?.semantic_document, "Local workflow");
+    }
+    return;
+  }
+  if (!force && owner.key === node.__boxKey) return;
+  try {
+    const draft = boxDrafts.get(owner.key);
+    const value = draft?.value ?? boxValue(storedBox(owner));
+    node.__boxKey = owner.key;
+    delete node.properties.semantic_document;
+    widgetByExactName(node,"text").value = value.text;
+    node.__center.load(value.text, value.semantic_document, draft?.error || (draft ? "Unsaved changes" : "Saved"));
+  } catch (e) {
+    node.__center.status(e.message);
+  }
+}
+
+function restoreManagerBoxes(manager) {
+  for (const n of getControlledNodes(manager).filter(isStateTextNode)) restoreBox(n, manager);
+}
+
+function editBox(node, text, doc) {
+  const owner = boxOwner(node);
+  const value = {text, semantic_document: doc ?? null};
+  widgetByExactName(node,"text").value = text;
+  node.__semantic = doc;
+  markNodeDirty(node);
+  if (!owner) {
+    if (node.inputs?.some(i => i.name === "state_control" && i.link != null) || node.__boxKey) {
+      node.__center.status("Save failed — reconnect the State Manager");
+      node.__boxError = true;
+      return;
+    }
+    if (doc) node.properties.semantic_document = doc;
+    else delete node.properties.semantic_document;
+    node.__center.status("Local workflow");
+    return;
+  }
+  try {
+    if (owner.key !== node.__boxKey) throw new Error("Reload the selected preset before editing.");
+    let draft = boxDrafts.get(owner.key);
+    if (draft && draft.node !== node) throw new Error("Another Text Box is editing this slot.");
+    if (!draft) {
+      draft = {owner, node, base:boxValue(storedBox(owner))};
+      boxDrafts.set(owner.key, draft);
+    }
+    draft.value = value;
+    node.__boxError = false;
+    node.__center.status(draft.error || "Unsaved changes");
+    clearTimeout(boxTimer);
+    boxTimer = setTimeout(() => flushBoxes().catch(() => {}), 350);
+  } catch (e) {
+    node.__boxError = true;
+    node.__center.status("Save failed — " + e.message);
+  }
+}
+
+async function writeBoxes() {
+  for (const [key, draft] of boxDrafts) {
+    const {node, owner, value} = draft;
+    const show = message => { if (node.__boxKey === key) node.__center?.status(message); };
+    if (draft.error) continue;
+    try {
+      await flushPendingLibraryWrites();
+      if (owner.user !== stateLibraryClient.userId ||
+          canonicalJson(boxValue(storedBox(owner))) !== canonicalJson(draft.base)) {
+        throw new Error("Conflict — preset changed. Review before retry.");
+      }
+      show("Saving…");
+      const {c,p,role,slot} = owner;
+      const snapshot = await stateLibraryRequest(
+        `/characters/${encodeURIComponent(c)}/prompts/${encodeURIComponent(p)}/semantic-box`, {
+          method:"PUT", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({...value,role,slot,expected_revision:stateLibraryClient.revision})
+        });
+      if ((snapshot.user_id && snapshot.user_id !== owner.user) ||
+          canonicalJson(boxValue(storedBox(owner,snapshot))) !== canonicalJson(value) ||
+          !installLibrarySnapshot(snapshot)) throw new Error("Snapshot mismatch. Review and retry.");
+      draft.base = value;
+      stateLibraryClient.lastAppliedNode = null;
+      if (value === draft.value) {
+        boxDrafts.delete(key);
+        show("Saved");
+      } else show("Unsaved changes");
+      refreshAllNodesFromLibrary();
+    } catch (e) {
+      draft.error = (e.status === 409 ? "Conflict — " : "Save failed — ") + e.message;
+      show(draft.error);
+    }
+  }
+}
+
+async function flushBoxes() {
+  clearTimeout(boxTimer);
+  while (boxWrite || [...boxDrafts.values()].some(d => !d.error)) {
+    if (!boxWrite) boxWrite = writeBoxes().finally(() => { boxWrite = null; });
+    await boxWrite;
+  }
+  const failed = [...boxDrafts.values()].find(d => d.error);
+  if (failed) throw stateManagerQueueBlocked(failed.error + " Use Retry in the Text Box.");
+}
+
+async function retryBox(node) {
+  const draft = boxDrafts.get(node.__boxKey);
+  if (!draft) return editBox(node, extractTextFromNode(node), node.__semantic);
+  const snapshot = await stateLibraryRequest();
+  const remote = boxValue(storedBox(draft.owner,snapshot));
+  if (canonicalJson(remote) !== canonicalJson(draft.base) &&
+      !confirm("Replace this saved version with your local draft?\n" + JSON.stringify(remote,null,2))) return;
+  if (snapshot.user_id !== draft.owner.user || !installLibrarySnapshot(snapshot)) throw new Error("Reload the library.");
+  draft.base = remote;
+  draft.error = null;
+  await flushBoxes();
+}
+
+function mountCenter(node) {
+  if (node.__center || !node.addDOMWidget) return;
+  const widget = widgetByExactName(node,"text");
+  if (!widget) return;
+  import("./semantic/center.js").then(({mount}) => {
+    node.properties ||= {};
+    node.__center = mount(node, widget, api, {
+      change:(text,doc) => editBox(node,text,doc),
+      retry:() => retryBox(node),
+    });
+    restoreBox(node, undefined, true);
+    chainNodeCallback(node,"onRemoved",() => node.__center?.destroy());
+  }).catch(e => console.error("Semantic editor unavailable",e));
+}
+
 function validateManagedQueueTextState() {
   const graphNodes = app?.graph?._nodes || [];
   for (const managerNode of graphNodes) {
@@ -1444,9 +1604,10 @@ function validateManagedQueueTextState() {
 
       const persistentText = String(saved.text ?? "");
       const localText = extractTextFromNode(textNode, role);
-      if (!persistentText && localText) {
+      if (persistentText !== localText || textNode.__boxError || (textNode.__center &&
+          canonicalJson(textNode.__semantic ?? null) !== canonicalJson(saved.semantic_document ?? null))) {
         throw stateManagerQueueBlocked(
-          `State Manager queue blocked: connected ${role}/${slot} Text Box contains unsaved text while the selected persistent preset is empty. Use Save connected (or a managed prompt write) and wait for it to complete before queueing.`,
+          `State Manager queue blocked: connected ${role}/${slot} Text Box has unsaved text or semantic changes. Retry saving or load the saved preset.`,
           "DSM_UNSAVED_MANAGED_TEXT",
         );
       }
@@ -1455,7 +1616,25 @@ function validateManagedQueueTextState() {
 }
 
 async function prepareStateManagerQueuePayload(promptPayload, queueIndex, total) {
-  await flushPendingLibraryWrites();
+  do {
+    await flushBoxes();
+    await flushPendingLibraryWrites();
+  } while (boxDrafts.size);
+  for (const n of app.graph?._nodes || []) {
+    if (!isStateTextNode(n)) continue;
+    const inputs = promptPayload?.output?.[String(n.id)]?.inputs;
+    if (!inputs || !n.__center) continue;
+    if (n.__boxError || n.__center.invalid()) throw stateManagerQueueBlocked("Resolve Text Box errors before queueing.");
+    const owner = boxOwner(n);
+    const workflow = n.properties.semantic_workflow || {};
+    if (owner) {
+      if (owner.key !== n.__boxKey) throw stateManagerQueueBlocked("Reload the selected prompt before queueing.");
+      inputs.semantic_snapshot = JSON.stringify({revision:stateLibraryClient.revision,workflow});
+    } else if (n.__semantic) {
+      inputs.text = extractTextFromNode(n);
+      inputs.semantic_snapshot = JSON.stringify({document:n.__semantic,workflow});
+    }
+  }
   validateManagedQueueTextState();
   return mutatePromptForStateManagers(promptPayload, queueIndex, total);
 }
@@ -1553,6 +1732,7 @@ async function initializeStateLibrary(
   setWidgetValue(widgets.uiStateWidget, serializeWorkflowUiState(uiState));
   refreshAllNodesFromLibrary();
   cacheRenderableState(node, state, status ? { ...uiState, status } : uiState);
+  restoreManagerBoxes(node);
   scheduleRender(node);
   return true;
 }
@@ -2023,6 +2203,7 @@ function updateState(node, state, uiState, opts = {}) {
   delete node.properties.dora_state_manager;
   delete node.properties.dora_state_manager_backup_node_uid;
   cacheRenderableState(node, normalizedState, nextUiState);
+  restoreManagerBoxes(node);
   if (opts.renameLoaderSlotFrom != null) {
     renameConnectedLoaderSlot(
       node,
@@ -3123,7 +3304,8 @@ function saveConnectedState(targetNode, character, prompt) {
     const role = getStateTextRole(textNode);
     const slot = ensureUniqueStateTextSlot(textNode, role, usedTextKeys, index);
     const value = extractTextFromNode(textNode, role);
-    setPromptTextBox(prompt, role, slot, value, stateTextLabel(textNode, role, slot));
+    const box = setPromptTextBox(prompt, role, slot, value, stateTextLabel(textNode, role, slot));
+    if (textNode.__semantic) box.semantic_document = structuredCloneCompat(textNode.__semantic);
     savedTextCounts[role] = (savedTextCounts[role] || 0) + 1;
   }
   if (savedTextCounts.positive) changes.push(`${savedTextCounts.positive} positive text box${savedTextCounts.positive === 1 ? "" : "es"}`);
@@ -3188,6 +3370,10 @@ function applyConnectedState(targetNode, character, prompt) {
     const slot = ensureUniqueStateTextSlot(textNode, role, usedTextKeys, index);
     const saved = findPromptTextBox(prompt, role, slot, { allowRoleFallback: false });
     if (!saved) continue;
+    if (textNode.__center) {
+      restoreBox(textNode, targetNode, true);
+      continue;
+    }
     if (applyTextToNode(textNode, saved.text, role)) {
       mirrorStateTextToDownstreamWidgets(textNode, saved.text, role);
       if (role === "positive") posChanged += 1;
@@ -3730,7 +3916,15 @@ function renderHeader(node, state, uiState, character, prompt) {
     }
   });
 
-  const saveConnected = makeButton("Save connected", () => {
+  const saveConnected = makeButton("Save connected", async () => {
+    if (boxDrafts.size) {
+      try { await flushBoxes(); } catch (error) { setStatus(node, error.message); return; }
+      const current = getCurrentState(node);
+      const selected = ensureSelection(node, current.state);
+      const captured = saveConnectedState(node, selected.character, selected.prompt);
+      updateState(node, current.state, current.uiState, { status: captured.join(", ") });
+      return;
+    }
     const changes = saveConnectedState(node, character, prompt);
     updateState(node, state, uiState, {
       characterId: character.id,
@@ -5686,6 +5880,7 @@ function installStateSeedQueuePatch() {
 function initializeStateTextNode(node) {
   if (node.__dsmStateTextInitialized) return;
   node.__dsmStateTextInitialized = true;
+  mountCenter(node);
 
   const sync = () => {
     try {
@@ -5697,10 +5892,12 @@ function initializeStateTextNode(node) {
 
   chainNodeCallback(node, "onWidgetChanged", function (name, value, oldValue, widget) {
     const widgetName = String(name ?? widget?.name ?? "").toLowerCase();
+    if (widgetName === "role" || widgetName === STATE_TEXT_SLOT_WIDGET) restoreBox(node);
     if (widgetName === "text" || widgetName === "role" || widgetName === STATE_TEXT_SLOT_WIDGET) sync();
   });
 
   chainNodeCallback(node, "onConnectionsChange", function () {
+    queueMicrotask(() => restoreBox(node));
     sync();
   });
 
@@ -5733,7 +5930,7 @@ function patchStateTextNodeDef(nodeType) {
   nodeType.prototype.onConfigure = function () {
     const result = originalOnConfigure?.apply(this, arguments);
     initializeStateTextNode(this);
-    requestAnimationFrame(() => syncStateTextNodeDownstream(this));
+    requestAnimationFrame(() => { restoreBox(this, undefined, true); syncStateTextNodeDownstream(this); });
     return result;
   };
 }

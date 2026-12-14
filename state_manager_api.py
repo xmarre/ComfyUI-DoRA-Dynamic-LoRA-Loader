@@ -168,6 +168,7 @@ def register_routes(
         except Exception as exc:
             return error_response(exc)
 
+    @routes.put("/dora_dynamic_lora/state-library/characters/{character_id}/prompts/{prompt_id}/semantic-box")
     @routes.put("/dora_dynamic_lora/state-library/characters/{character_id}/prompts/{prompt_id}/text-box")
     async def state_manager_update_prompt_text_box(request):
         try:
@@ -203,6 +204,7 @@ def register_routes(
                 text,
                 payload.get("expected_revision"),
                 label,
+                **({"semantic_document": payload["semantic_document"]} if "semantic_document" in payload else {}),
             )
 
             LOGGER.info(
