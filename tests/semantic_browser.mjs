@@ -1,0 +1,78 @@
+// Pass object_info JSON from a compatible SLRD installation as the first argument.
+import {chromium} from "playwright";
+import {readFile} from "node:fs/promises";
+import assert from "node:assert/strict";
+const browser=await chromium.launch({executablePath:process.env.CHROMIUM || undefined,args:["--no-sandbox"]});
+try {
+  const page=await browser.newPage();
+  const errors=[];
+  page.on("pageerror",e=>errors.push(e.message));
+  page.on("console",m=>{if(m.type()==="error")console.error(m.text());});
+  page.setDefaultTimeout(4000);
+  await page.route("http://localhost/**",async route=>{
+    const file=new URL(route.request().url()).pathname.slice(1);
+    if(!file)return route.fulfill({contentType:"text/html",body:"<body></body>"});
+    return route.fulfill({contentType:"text/javascript",body:await readFile(new URL("../web/semantic/"+file,import.meta.url))});
+  });
+  await page.goto("http://localhost/");
+  await page.evaluate(async schema=>{
+    const {mount}=await import("/center.js");
+    const api=new EventTarget();
+    api.fetchApi=async()=>({json:async()=>schema});
+    const node={properties:{},addDOMWidget(n,t,root){document.body.append(root);return {};}};
+    const widget={value:"red, __wave__, red"};
+    const center=mount(node,widget,api,{change:(text,doc)=>window.latest={text,doc},retry:()=>{}});
+    await center.load(widget.value,null,"Local workflow");
+  }, JSON.parse(await readFile(process.argv[2],"utf8")));
+  const click=name=>page.getByRole("button",{name,exact:true}).click();
+  await click("Semantic mode");await click("+ Group");
+  const content=page.locator(".cm-content");
+  await content.focus();
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("Control+Shift+ArrowRight");
+  await click("Assign selection");
+  assert.equal(await page.evaluate(()=>latest.doc.anchors.length),1);
+  await click("Undo");assert.equal(await page.evaluate(()=>latest.doc.anchors.length),0);
+  await click("Redo");assert.equal(await page.evaluate(()=>latest.doc.anchors.length),1);
+  await content.focus();await page.keyboard.press("Control+Home");
+  await page.keyboard.insertText("😀 ");
+  assert.equal(await page.evaluate(()=>latest.doc.anchors[0].from),3);
+  await content.focus();
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  for(let i=0;i<3;i++)await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.type("__standing__");
+  assert.equal(await page.evaluate(()=>latest.text.slice(latest.doc.anchors[0].from,latest.doc.anchors[0].to)),"__standing__");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("ArrowRight");
+  for(let i=0;i<12;i++)await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.press("Control+c");
+  await page.keyboard.press("Control+End");
+  await page.keyboard.press("Control+v");
+  assert.equal(await page.evaluate(()=>latest.doc.anchors.length),2);
+  const perf=await page.evaluate(async()=>{
+    const {editor,unit}=await import("/editor.js");
+    const parent=document.createElement("div");document.body.append(parent);
+    const t="red __wave__ red ", group={name:"g",color:"#ffee44",enabled:true,id:"g",overrides:{}};
+    const d={id:"x",encoder:{},groups:[group],anchors:[{group:"g",id:"a",from:4,to:12,mode:"selected"}]};
+    let current;
+    const cm=editor(parent,t,d,(text,doc)=>current={text,doc},()=>{});
+    cm.insert(...unit(t,7),"__standing__");
+    const replaced=current.doc.anchors[0];
+    cm.undo();const restored=current.doc.anchors[0];cm.redo();
+    cm.insert(4,16,"");const deleted=current.doc.anchors.length;
+    cm.destroy();
+    d.anchors=Array.from({length:500},(_,i)=>({...d.anchors[0],id:String(i),from:i*t.length,to:i*t.length+3}));
+    const long=editor(parent,t.repeat(500),d,()=>{},()=>{});
+    const start=performance.now();
+    for(let i=0;i<50;i++)long.insert(0,0,"z");
+    const elapsed=performance.now()-start;
+    long.destroy();
+    return {elapsed,replaced,restored,deleted};
+  });
+  assert.equal(perf.replaced.to,16);assert.equal(perf.restored.to,12);assert.equal(perf.deleted,0);
+  assert.deepEqual(errors,[]);
+  console.log("50 synchronous transactions, 500 annotations, 8500 UTF-16 units (ms)",perf.elapsed);
+}finally{await browser.close();}
