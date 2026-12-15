@@ -1198,3 +1198,212 @@ def test_handler_registration_prepends_without_reordering_other_handlers(bridge)
     assert len(PromptServer.instance.on_prompt_handlers) == 3
     assert PromptServer.instance.on_prompt_handlers[0] is not first_owned
     assert PromptServer.instance.on_prompt_handlers[1:] == [impact_handler, other_handler]
+
+
+def test_atomic_semantic_projection_and_queue_revision(bridge, configured_nodes):
+    nodes = configured_nodes
+    store = nodes._get_state_manager_store()
+    character = _persistent_character("old")
+    store.replace([character], 0)
+    cid, pid = character["id"], character["prompts"][0]["id"]
+    text = "😀 red __wave__"
+    doc = dict(version=1, id="document", encoder={}, options={}, groups=[
+        dict(id="g", name="color", enabled=True, color="#00ff00", overrides=dict(gain=2))],
+        anchors=[dict(id="a", group="g", mode="selected", **{"from": 3, "to": 6})])
+
+    def freeze(revision):
+        payload = _prompt(nodes, character)
+        graph = payload["prompt"]
+        graph["250"]["inputs"]["semantic_snapshot"] = json.dumps({"revision": revision})
+        graph["252"] = dict(class_type="Krea2SemanticTextEncode", inputs=dict(semantic_selection=["250", 1]))
+        graph["253"] = dict(class_type="Krea2TokenGuidance", inputs=dict(semantic_policy=["250", 2]))
+        bridge.materialize_state_manager_impact_prompts(
+            payload, resolve_payload=nodes._resolve_dora_state_payload,
+            resolve_snapshot=nodes._resolve_dora_state_payload_snapshot,
+            library_user_from_ui_state=nodes._queued_library_user_from_ui_state,
+            text_for_box=nodes._state_payload_text_for_box, ordering_verified=True)
+        assert graph["251"]["inputs"]["wildcard_text"] == text
+        assert graph["250"]["inputs"] == dict(role="positive", state_slot="default", text=text)
+        return graph["252"]["inputs"]["semantic_selection"], graph["253"]["inputs"]["semantic_policy"]
+
+    def write(revision):
+        store.update_prompt_text_box(cid, pid, "positive", "default", text, revision, semantic_document=doc)
+        return freeze(revision+1)
+
+    selection, policy = write(1)
+    assert json.loads(selection)["groups"][0]["targets"] == [dict(start=2, end=5, mode="selected")]
+    doc["groups"][0]["color"] = "#000000"
+    assert write(2) == (selection, policy)
+    doc["groups"][0]["overrides"]["gain"] = 4
+    second, updated = write(3)
+    assert second == selection and updated != policy
+    assert json.loads(policy)["groups"][0]["overrides"]["gain"] == 2
+    with pytest.raises(ValueError, match="changed after"):
+        freeze(2)
+    with pytest.raises(ValueError, match="compatible semantic"):
+        store.update_prompt_text_box(cid, pid, "positive", "default", "other", 4)
+    doc["anchors"][0]["from"] = 1
+    with pytest.raises(ValueError, match="UTF-16"):
+        bridge._semantic_projections(text, doc, {})
+
+
+def test_semantic_snapshot_preserves_plain_text_box_link_and_checks_user(bridge):
+    inputs = dict(role="positive", state_slot="default", text="red", state_control=["1", 7])
+    graph = {"2": dict(class_type="State Manager Text Box", inputs=inputs)}
+    managed = {"2": dict(role="positive", slot="default", library_user_id="alice",
+                         snapshot=dict(library_revision=5, payload={"text_boxes": []}))}
+    inputs["semantic_snapshot"] = json.dumps(dict(revision=5, user="bob"))
+    with pytest.raises(ValueError, match="user changed"):
+        bridge._freeze_semantic_inputs(graph, managed)
+    inputs["semantic_snapshot"] = json.dumps(dict(revision=5, user="alice"))
+    bridge._freeze_semantic_inputs(graph, managed)
+    assert inputs == dict(role="positive", state_slot="default", text="red", state_control=["1", 7])
+
+
+def test_expected_box_ignores_unrelated_revision_and_rejects_changed_content(bridge):
+    box = dict(role="positive", slot="default", text="red", semantic_document=None)
+    inputs = dict(role="positive", state_slot="default", text="red", state_control=["1", 7])
+    graph = {"2": dict(class_type="State Manager Text Box", inputs=inputs)}
+    managed = {"2": dict(role="positive", slot="default", library_user_id="alice",
+                         snapshot=dict(library_revision=99, payload={"text_boxes": [box]}))}
+    expected = dict(user="alice", expected_box=dict(text="red", semantic_document=None))
+    inputs["semantic_snapshot"] = json.dumps(expected)
+    bridge._freeze_semantic_inputs(graph, managed)
+    assert "semantic_snapshot" not in inputs
+    box["text"] = "blue"
+    inputs["semantic_snapshot"] = json.dumps(expected)
+    with pytest.raises(ValueError, match="Text Box changed"):
+        bridge._freeze_semantic_inputs(graph, managed)
+
+
+def test_policy_trial_changes_only_policy_projection(bridge):
+    doc = dict(version=1, id="doc", encoder={}, options={}, groups=[
+        dict(id="g", name="color", enabled=True, color="#00ff00", overrides=dict(gain=2))],
+        anchors=[dict(id="a", group="g", mode="selected", **{"from": 0, "to": 3})])
+    original_selection, original_policy = bridge._semantic_projections("red", doc, {})
+    trial = dict(groups=[dict(id="g", enabled=False, overrides=dict(gain=4))],
+                 options={}, include_inline=False)
+    selection, policy = bridge._semantic_projections("red", doc, {}, trial)
+    assert selection == original_selection
+    assert policy != original_policy
+    assert json.loads(policy)["groups"][0]["enabled"] is False
+    assert doc["groups"][0]["enabled"] is True
+    trial["groups"][0]["id"] = "foreign"
+    with pytest.raises(ValueError, match="another semantic document"):
+        bridge._semantic_projections("red", doc, {}, trial)
+
+
+def test_registered_semantic_failure_rejects_all_output_branches(configured_nodes, bridge):
+    nodes = configured_nodes
+    character = _persistent_character("red")
+    nodes._get_state_manager_store().replace([character], 0)
+    payload = _prompt(nodes, character)
+    payload["prompt"]["250"]["inputs"]["semantic_snapshot"] = json.dumps(dict(revision=99))
+    payload["prompt"]["900"] = dict(class_type="IndependentOutput", inputs={})
+    payload["partial_execution_targets"] = ["900"]
+    class Server:
+        on_prompt_handlers = []
+        def add_on_prompt_handler(self, handler):
+            self.on_prompt_handlers.append(handler)
+    class PromptServer:
+        instance = Server()
+    bridge.register_prompt_bridge(PromptServer,
+        resolve_payload=nodes._resolve_dora_state_payload,
+        resolve_snapshot=nodes._resolve_dora_state_payload_snapshot,
+        library_user_from_ui_state=nodes._queued_library_user_from_ui_state,
+        text_for_box=nodes._state_payload_text_for_box)
+    result = PromptServer.instance.on_prompt_handlers[0](payload)
+    assert list(result["prompt"]) == ["250"]
+    assert result["partial_execution_targets"] == ["250"]
+    rejected = result["prompt"]["250"]
+    assert rejected["class_type"] == "State Manager Semantic Queue Rejected"
+    assert "changed after" in nodes.StateManagerSemanticQueueRejected.VALIDATE_INPUTS(**rejected["inputs"])
+    assert "900" in payload["prompt"]
+
+
+def test_linked_legacy_preset_projects_neutral_semantics_without_mutating_library(bridge):
+    box = dict(role="positive", slot="default", text="legacy __wave__")
+    snapshot = dict(library_revision=99, payload={"text_boxes": [box]})
+    managed = {"2": dict(role="positive", slot="default", library_user_id="alice", snapshot=snapshot)}
+
+    def make_graph(submitted):
+        return {
+            "2": dict(class_type="State Manager Text Box", inputs=dict(
+                role="positive", state_slot="default", text=box["text"], state_control=["1", 7],
+                semantic_snapshot=json.dumps(submitted))),
+            "3": dict(class_type="Krea2SemanticTextEncode", inputs=dict(semantic_selection=["2", 1])),
+            "4": dict(class_type="Krea2TokenGuidance", inputs=dict(semantic_policy=["2", 2])),
+        }
+
+    expected = dict(user="alice", expected_box=dict(text=box["text"], semantic_document=None),
+                    workflow=dict(enabled=True))
+    graph = make_graph(expected)
+    bridge._freeze_semantic_inputs(graph, managed)
+    selection = json.loads(graph["3"]["inputs"]["semantic_selection"])
+    policy = json.loads(graph["4"]["inputs"]["semantic_policy"])
+    assert selection == dict(version=1, kind="selection", template=box["text"], options={}, groups=[])
+    assert policy == dict(version=1, kind="policy", selection=selection, groups=[],
+                          include_inline=False, options=dict(enabled=False))
+    assert graph["2"]["inputs"] == dict(role="positive", state_slot="default", text=box["text"])
+    assert "semantic_document" not in box
+
+    with pytest.raises(ValueError, match="Temporary policy requires"):
+        bridge._freeze_semantic_inputs(make_graph({**expected, "trial_policy": {}}), managed)
+    with pytest.raises(ValueError, match="Text Box changed"):
+        bridge._freeze_semantic_inputs(make_graph({**expected, "expected_box": dict(
+            text="old", semantic_document=None)}), managed)
+
+    graph = make_graph({})
+    snapshot["payload"]["text_boxes"] = []
+    with pytest.raises(ValueError, match="no exact semantic Text Box slot"):
+        bridge._freeze_semantic_inputs(graph, managed)
+
+    graph = make_graph(dict(document=None))
+    del graph["2"]["inputs"]["state_control"]
+    bridge._freeze_semantic_inputs(graph, {})
+    assert json.loads(graph["4"]["inputs"]["semantic_policy"]) == policy
+    graph = make_graph({})
+    del graph["2"]["inputs"]["state_control"]
+    with pytest.raises(ValueError, match="snapshot is missing"):
+        bridge._freeze_semantic_inputs(graph, {})
+
+
+def test_store_backed_semantic_legacy_semantic_switch(bridge, configured_nodes):
+    nodes = configured_nodes
+    store = nodes._get_state_manager_store()
+    text_a, text_b = "red", "legacy __wave__"
+    character = _persistent_character(text_a)
+    legacy = _persistent_character(text_b)["prompts"][0]
+    character["prompts"].append(legacy)
+    store.replace([character], 0)
+    cid, aid = character["id"], character["prompts"][0]["id"]
+    doc = dict(version=1, id="doc", encoder={}, options={}, groups=[
+        dict(id="g", name="color", enabled=True, color="#00ff00", overrides=dict(gain=2))],
+        anchors=[dict(id="a", group="g", mode="selected", **{"from": 0, "to": 3})])
+    store.update_prompt_text_box(cid, aid, "positive", "default", text_a, 1, semantic_document=doc)
+
+    def freeze(pid, text, document):
+        payload = _prompt(nodes, character)
+        graph = payload["prompt"]
+        graph["249"]["inputs"]["selected_prompt_id"] = pid
+        graph["250"]["inputs"]["semantic_snapshot"] = json.dumps(
+            dict(expected_box=dict(text=text, semantic_document=document)))
+        graph["252"] = dict(class_type="Krea2SemanticTextEncode", inputs=dict(semantic_selection=["250", 1]))
+        graph["253"] = dict(class_type="Krea2TokenGuidance", inputs=dict(semantic_policy=["250", 2]))
+        bridge.materialize_state_manager_impact_prompts(
+            payload, resolve_payload=nodes._resolve_dora_state_payload,
+            resolve_snapshot=nodes._resolve_dora_state_payload_snapshot,
+            library_user_from_ui_state=nodes._queued_library_user_from_ui_state,
+            text_for_box=nodes._state_payload_text_for_box, ordering_verified=True)
+        assert graph["250"]["inputs"]["text"] == text
+        assert graph["251"]["inputs"]["wildcard_text"] == text
+        return (json.loads(graph["252"]["inputs"]["semantic_selection"]),
+                json.loads(graph["253"]["inputs"]["semantic_policy"]))
+
+    a = freeze(aid, text_a, doc)
+    assert a[1]["groups"][0]["overrides"] == {"gain": 2}
+    b = freeze(legacy["id"], text_b, None)
+    assert b[0]["groups"] == b[1]["groups"] == []
+    assert b[1]["options"] == {"enabled": False}
+    assert b[1]["include_inline"] is False
+    assert freeze(aid, text_a, doc) == a
