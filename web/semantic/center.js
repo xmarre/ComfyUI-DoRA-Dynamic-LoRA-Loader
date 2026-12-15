@@ -320,6 +320,7 @@ export function mount(node,widget,api,actions) {
   function stale() {revision++; if (inspector) inspector.textContent="Previous execution · stale or unverified";}
   function update(str,d) {
     const previous=doc;
+    const wasTextOnly=!rawDoc;
     const hadTrial=!!trial;
     if(hadTrial) {
       trial=null;trialKind=null;previousTrial=null;node.__semanticTrial=null;
@@ -333,7 +334,7 @@ export function mount(node,widget,api,actions) {
     actions.change(rawText,rawDoc);
     refreshProfileAvailability?.();
     stale();
-    if (hadTrial || previous.groups!==d.groups || previous.options!==d.options) redraw();
+    if (wasTextOnly || hadTrial || previous.groups!==d.groups || previous.options!==d.options) redraw();
     else if(previous.anchors.length!==d.anchors.length ||
       (advanced.parentElement.open && !equal(previous.anchors.map(a=>[a.id,a.phrase??"",a.mode]),
                                             d.anchors.map(a=>[a.id,a.phrase??"",a.mode]))))drawGroups();
@@ -375,8 +376,11 @@ export function mount(node,widget,api,actions) {
     for(const text of ["On","","Group",signed?"Coeff.":"Gain / str.","Stage"])element("span",heading,text);
     if(!doc.groups.length){
       const empty=element("div",table,null,{style:"padding:10px;font-size:12px"});
-      element("div",empty,"Create a group or import the targets from your existing semantic nodes.");
-      button(empty,"Import existing targets",()=>start(true));
+      element("div",empty,rawDoc?"Create a group or import the targets from your existing semantic nodes.":
+        "Text-only preset · no semantic groups saved. Load a profile or create groups.");
+      const controls=row(empty);
+      if(!rawDoc)button(controls,"Open profiles",()=>showPage("Settings"));
+      button(controls,"Import existing targets",()=>start(true));
     }
     for (const g of doc.groups) {
       const r=element("div",table,null,{className:"group-row"}),o=g.overrides;
@@ -755,7 +759,6 @@ export function mount(node,widget,api,actions) {
       ({text,doc,separator}=coordinates);
       active=undefined;
       build();invalid=false;
-      if(!rawDoc)message.textContent="Text-only preset · no semantic groups saved. Load a profile or add groups to configure guidance.";
       if(persist)actions.change(str,data);
     } catch(e) {
       if(ticket!==serial)return;
@@ -773,8 +776,7 @@ export function mount(node,widget,api,actions) {
           a.from=map(a.from);a.to=map(a.to);
         }
         const normalized=rawText.replace(/\r\n?/g,"\n");
-        await load(normalized,copy,"Unsaved changes");
-        if(!invalid)actions.change(normalized,copy);
+        await load(normalized,copy,"Unsaved changes",true);
       });
     }
   }
@@ -801,8 +803,7 @@ export function mount(node,widget,api,actions) {
     }
     d.encoder=sparse(encoder,d.encoder);d.options=sparse(guidance,d.options);
     node.properties.semantic_workflow=importing?prefs:{...prefs,...node.properties.semantic_workflow};
-    await load(source,d,"Unsaved changes");
-    if(rawDoc===d&&!invalid)actions.change(source,d);
+    await load(source,d,"Unsaved changes",true);
   }
   const toggle=button(primaryActions,"Semantic mode",async()=>{
     if(!doc)return start(false);

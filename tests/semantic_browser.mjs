@@ -292,13 +292,49 @@ try {
   // Preset A (annotated) -> legacy B (no semantic_document) -> A. The
   // same editor and named profiles must remain available, with no draft
   // created by selection and no stale group or trial carried into B.
-  const beforeSwitch=await page.evaluate(async()=>{
+  const managerCode=(await readFile(new URL("../web/dora_state_manager.js",import.meta.url),"utf8")).replace(/^import .*$/gm,"");
+  const beforeSwitch=await page.evaluate(code=>{
     const saved=structuredClone(node.__semantic);
     const text=widget.value;
-    node.outputs[1].links=[10];node.outputs[2].links=[11];
-    await center.load("legacy prompt, __wave__",null,"Saved");
+    const calls=[];
+    const app={registerExtension(){},graph:null};
+    const api={async fetchApi(path,opts){calls.push({path,method:opts?.method||"GET"});return {ok:true,json:async()=>({})};}};
+    // Use the real State Manager preset tile, updateState, owner resolution
+    // and restoreBox; only the network and graph host are replaced.
+    const h=Function("app","api","requestAnimationFrame","window",code+
+      "\nreturn {stateLibraryClient,normalizeState,defaultUiState,restoreBox,renderPresetTile};")(app,api,()=>1,window);
+    const state=h.normalizeState({version:3,characters:[{id:"c",name:"C",prompts:[
+      {id:"a",name:"Annotated A",positive:text,text_boxes:[{role:"positive",slot:"default",text,semantic_document:saved}]},
+      {id:"b",name:"Legacy B",positive:"legacy prompt, __wave__"},
+      {id:"c",name:"Legacy C",positive:"second legacy prompt"}
+    ]}]});
+    h.stateLibraryClient.state=structuredClone(state);
+    h.stateLibraryClient.revision=10;
+    h.stateLibraryClient.canonical=null;
+    const w=(name,value)=>({name,value});
+    const manager={id:1,type:"State Manager",comfyClass:"State Manager",properties:{},
+      __dsm:{state:structuredClone(state),uiState:h.defaultUiState()},
+      widgets:[w("selected_character_id","c"),w("selected_prompt_id","a")],
+      outputs:[{name:"state_control",links:[10]}]};
+    widget.name="text";
+    Object.assign(node,{id:2,type:"State Manager Text Box",comfyClass:"State Manager Text Box",
+      inputs:[{name:"state_control",link:10}],widgets:[w("role","positive"),w("state_slot","default"),widget],
+      getInputNode:()=>manager,__center:center});
+    node.outputs[1].links=[20];node.outputs[2].links=[21];
+    app.graph={_nodes:[manager,node],getNodeById:id=>String(id)==="2"?node:manager,
+      links:{10:{target_id:2,target_slot:0}}};
+    node.graph=manager.graph=app.graph;
+    h.restoreBox(node,manager,true);
+    const list=document.createElement("div");
+    document.body.append(list);
+    for(const prompt of state.characters[0].prompts)
+      list.append(h.renderPresetTile(manager,state.characters[0],prompt,"c","a"));
+    window.switchHarness={h,manager,calls};
     return {saved,text,writes};
-  });
+  },managerCode);
+  await openProfiles();await picker.selectOption(key);await click("Apply policy");
+  assert.notEqual(await page.evaluate(()=>node.__semanticTrial),null);
+  await click("Legacy B");
   assert.equal(await page.locator(".editor-page").isVisible(),true);
   assert.equal(await page.locator(".group-row:not(.group-head)").count(),0);
   assert.deepEqual(await page.locator(".cm-line").allTextContents(),["legacy prompt, __wave__"]);
@@ -308,13 +344,17 @@ try {
   await openProfiles();await picker.selectOption(key);
   assert.equal(await page.getByRole("button",{name:"Load profile",exact:true}).isEnabled(),true);
   assert.equal(await page.getByRole("button",{name:"Apply policy",exact:true}).isEnabled(),false);
-  await page.evaluate(async ({text,saved})=>center.load(text,saved,"Saved"),beforeSwitch);
+  await click("Annotated A");
   assert.equal(await page.locator(".group-row:not(.group-head)").count(),2);
   assert.deepEqual(await page.evaluate(()=>node.__semantic),beforeSwitch.saved);
   assert.equal(await page.evaluate(()=>writes),beforeSwitch.writes);
   // Load a named profile straight into a legacy preset; the complete
   // prompt/document must go through the normal change callback exactly once.
-  await page.evaluate(async()=>center.load("second legacy prompt",null,"Saved"));
+  await click("Legacy C");
+  assert.equal(await page.evaluate(()=>widget.value),"second legacy prompt");
+  assert.equal(await page.evaluate(()=>switchHarness.calls.filter(c=>c.method!=="GET").length),0);
+  assert.equal(await page.evaluate(()=>switchHarness.h.stateLibraryClient.revision),10);
+  assert.equal(await page.evaluate(()=>switchHarness.h.stateLibraryClient.state.characters[0].prompts[1].text_boxes[0].semantic_document),undefined);
   await openProfiles();await picker.selectOption(key);
   page.once("dialog",dialog=>dialog.accept());await click("Load profile");
   assert.equal(await page.evaluate(()=>writes),beforeSwitch.writes+1);

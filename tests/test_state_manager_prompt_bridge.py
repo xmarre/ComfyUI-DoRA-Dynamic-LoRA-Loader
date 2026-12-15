@@ -1366,3 +1366,44 @@ def test_linked_legacy_preset_projects_neutral_semantics_without_mutating_librar
     del graph["2"]["inputs"]["state_control"]
     with pytest.raises(ValueError, match="snapshot is missing"):
         bridge._freeze_semantic_inputs(graph, {})
+
+
+def test_store_backed_semantic_legacy_semantic_switch(bridge, configured_nodes):
+    nodes = configured_nodes
+    store = nodes._get_state_manager_store()
+    text_a, text_b = "red", "legacy __wave__"
+    character = _persistent_character(text_a)
+    legacy = _persistent_character(text_b)["prompts"][0]
+    character["prompts"].append(legacy)
+    store.replace([character], 0)
+    cid, aid = character["id"], character["prompts"][0]["id"]
+    doc = dict(version=1, id="doc", encoder={}, options={}, groups=[
+        dict(id="g", name="color", enabled=True, color="#00ff00", overrides=dict(gain=2))],
+        anchors=[dict(id="a", group="g", mode="selected", **{"from": 0, "to": 3})])
+    store.update_prompt_text_box(cid, aid, "positive", "default", text_a, 1, semantic_document=doc)
+
+    def freeze(pid, text, document):
+        payload = _prompt(nodes, character)
+        graph = payload["prompt"]
+        graph["249"]["inputs"]["selected_prompt_id"] = pid
+        graph["250"]["inputs"]["semantic_snapshot"] = json.dumps(
+            dict(expected_box=dict(text=text, semantic_document=document)))
+        graph["252"] = dict(class_type="Krea2SemanticTextEncode", inputs=dict(semantic_selection=["250", 1]))
+        graph["253"] = dict(class_type="Krea2TokenGuidance", inputs=dict(semantic_policy=["250", 2]))
+        bridge.materialize_state_manager_impact_prompts(
+            payload, resolve_payload=nodes._resolve_dora_state_payload,
+            resolve_snapshot=nodes._resolve_dora_state_payload_snapshot,
+            library_user_from_ui_state=nodes._queued_library_user_from_ui_state,
+            text_for_box=nodes._state_payload_text_for_box, ordering_verified=True)
+        assert graph["250"]["inputs"]["text"] == text
+        assert graph["251"]["inputs"]["wildcard_text"] == text
+        return (json.loads(graph["252"]["inputs"]["semantic_selection"]),
+                json.loads(graph["253"]["inputs"]["semantic_policy"]))
+
+    a = freeze(aid, text_a, doc)
+    assert a[1]["groups"][0]["overrides"] == {"gain": 2}
+    b = freeze(legacy["id"], text_b, None)
+    assert b[0]["groups"] == b[1]["groups"] == []
+    assert b[1]["options"] == {"enabled": False}
+    assert b[1]["include_inline"] is False
+    assert freeze(aid, text_a, doc) == a
