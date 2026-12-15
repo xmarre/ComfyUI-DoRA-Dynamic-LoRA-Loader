@@ -305,8 +305,9 @@ try {
       "\nreturn {stateLibraryClient,normalizeState,defaultUiState,restoreBox,renderPresetTile};")(app,api,()=>1,window);
     const state=h.normalizeState({version:3,characters:[{id:"c",name:"C",prompts:[
       {id:"a",name:"Annotated A",positive:text,text_boxes:[{role:"positive",slot:"default",text,semantic_document:saved}]},
-      {id:"b",name:"Legacy B",positive:"legacy prompt, __wave__"},
       {id:"c",name:"Legacy C",positive:"second legacy prompt"}
+    ]},{id:"other",name:"Other character",prompts:[
+      {id:"b",name:"Legacy B",positive:"legacy prompt, __wave__"}
     ]}]});
     h.stateLibraryClient.state=structuredClone(state);
     h.stateLibraryClient.revision=10;
@@ -327,8 +328,9 @@ try {
     h.restoreBox(node,manager,true);
     const list=document.createElement("div");
     document.body.append(list);
-    for(const prompt of state.characters[0].prompts)
-      list.append(h.renderPresetTile(manager,state.characters[0],prompt,"c","a"));
+    for(const character of state.characters)
+      for(const prompt of character.prompts)
+        list.append(h.renderPresetTile(manager,character,prompt,"c","a"));
     window.switchHarness={h,manager,calls};
     return {saved,text,writes};
   },managerCode);
@@ -354,7 +356,7 @@ try {
   assert.equal(await page.evaluate(()=>widget.value),"second legacy prompt");
   assert.equal(await page.evaluate(()=>switchHarness.calls.filter(c=>c.method!=="GET").length),0);
   assert.equal(await page.evaluate(()=>switchHarness.h.stateLibraryClient.revision),10);
-  assert.equal(await page.evaluate(()=>switchHarness.h.stateLibraryClient.state.characters[0].prompts[1].text_boxes[0].semantic_document),undefined);
+  assert.equal(await page.evaluate(()=>switchHarness.h.stateLibraryClient.state.characters[1].prompts[0].text_boxes[0].semantic_document),undefined);
   await openProfiles();await picker.selectOption(key);
   page.once("dialog",dialog=>dialog.accept());await click("Load profile");
   assert.equal(await page.evaluate(()=>writes),beforeSwitch.writes+1);
