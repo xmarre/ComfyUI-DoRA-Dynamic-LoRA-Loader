@@ -1319,3 +1319,50 @@ def test_registered_semantic_failure_rejects_all_output_branches(configured_node
     assert rejected["class_type"] == "State Manager Semantic Queue Rejected"
     assert "changed after" in nodes.StateManagerSemanticQueueRejected.VALIDATE_INPUTS(**rejected["inputs"])
     assert "900" in payload["prompt"]
+
+
+def test_linked_legacy_preset_projects_neutral_semantics_without_mutating_library(bridge):
+    box = dict(role="positive", slot="default", text="legacy __wave__")
+    snapshot = dict(library_revision=99, payload={"text_boxes": [box]})
+    managed = {"2": dict(role="positive", slot="default", library_user_id="alice", snapshot=snapshot)}
+
+    def make_graph(submitted):
+        return {
+            "2": dict(class_type="State Manager Text Box", inputs=dict(
+                role="positive", state_slot="default", text=box["text"], state_control=["1", 7],
+                semantic_snapshot=json.dumps(submitted))),
+            "3": dict(class_type="Krea2SemanticTextEncode", inputs=dict(semantic_selection=["2", 1])),
+            "4": dict(class_type="Krea2TokenGuidance", inputs=dict(semantic_policy=["2", 2])),
+        }
+
+    expected = dict(user="alice", expected_box=dict(text=box["text"], semantic_document=None),
+                    workflow=dict(enabled=True))
+    graph = make_graph(expected)
+    bridge._freeze_semantic_inputs(graph, managed)
+    selection = json.loads(graph["3"]["inputs"]["semantic_selection"])
+    policy = json.loads(graph["4"]["inputs"]["semantic_policy"])
+    assert selection == dict(version=1, kind="selection", template=box["text"], options={}, groups=[])
+    assert policy == dict(version=1, kind="policy", selection=selection, groups=[],
+                          include_inline=False, options=dict(enabled=False))
+    assert graph["2"]["inputs"] == dict(role="positive", state_slot="default", text=box["text"])
+    assert "semantic_document" not in box
+
+    with pytest.raises(ValueError, match="Temporary policy requires"):
+        bridge._freeze_semantic_inputs(make_graph({**expected, "trial_policy": {}}), managed)
+    with pytest.raises(ValueError, match="Text Box changed"):
+        bridge._freeze_semantic_inputs(make_graph({**expected, "expected_box": dict(
+            text="old", semantic_document=None)}), managed)
+
+    graph = make_graph({})
+    snapshot["payload"]["text_boxes"] = []
+    with pytest.raises(ValueError, match="no exact semantic Text Box slot"):
+        bridge._freeze_semantic_inputs(graph, managed)
+
+    graph = make_graph(dict(document=None))
+    del graph["2"]["inputs"]["state_control"]
+    bridge._freeze_semantic_inputs(graph, {})
+    assert json.loads(graph["4"]["inputs"]["semantic_policy"]) == policy
+    graph = make_graph({})
+    del graph["2"]["inputs"]["state_control"]
+    with pytest.raises(ValueError, match="snapshot is missing"):
+        bridge._freeze_semantic_inputs(graph, {})

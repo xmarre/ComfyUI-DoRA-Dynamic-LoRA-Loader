@@ -204,3 +204,22 @@ test("unrelated remote revision retries the unchanged box once",async()=>{
   assert.equal(calls.length,2);
   assert.equal(state.state.characters[0].prompts[1].text_boxes[0].text,"remote B");
 });
+
+test("switching from semantic to text-only and back queues the exact selected box without new writes",async()=>{
+  const {edit,flush,select,queue,calls,n}=await fixture();
+  const doc={version:1,id:"a-doc",groups:[],anchors:[],options:{},encoder:{}};
+  n.outputs=[{links:[]},{links:[20]},{links:[21]}];
+  edit("annotated A",doc);await flush();
+  const a=await queue();
+  assert.deepEqual(JSON.parse(a.semantic_snapshot).expected_box,{text:"annotated A",semantic_document:doc});
+  select("b");
+  assert.equal(n.__semantic,null);
+  assert.equal(n.widgets[2].value,"b");
+  const b=await queue();
+  assert.deepEqual(JSON.parse(b.semantic_snapshot).expected_box,{text:"b",semantic_document:null});
+  assert.equal(calls.length,1);
+  select("a");
+  assert.deepEqual(n.__semantic,doc);
+  assert.deepEqual(JSON.parse((await queue()).semantic_snapshot).expected_box,{text:"annotated A",semantic_document:doc});
+  assert.equal(calls.length,1);
+});

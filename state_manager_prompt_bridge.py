@@ -600,7 +600,8 @@ def _freeze_semantic_inputs(prompt, managed):
             continue
         submitted = json.loads(inputs.get("semantic_snapshot", "{}"))
         info = managed.get(str(node_id))
-        if "state_control" in inputs:
+        is_managed = "state_control" in inputs
+        if is_managed:
             if info is None:
                 raise ValueError("Cannot verify managed Text Box ownership")
             snapshot = info["snapshot"]
@@ -614,6 +615,8 @@ def _freeze_semantic_inputs(prompt, managed):
             elif "revision" in submitted and submitted["revision"] != snapshot["library_revision"]:
                 raise ValueError("State Manager changed after queue preparation. Reload and retry.")
             if node_id in consumers:
+                if box is None:
+                    raise ValueError("Selected preset has no exact semantic Text Box slot")
                 # Text and policy now refer to one immutable store read. Do not retain
                 # unrelated manager settings and revisions in the text encoder key.
                 del inputs["state_control"]
@@ -621,7 +624,19 @@ def _freeze_semantic_inputs(prompt, managed):
             doc = submitted.get("document")
         inputs.pop("semantic_snapshot", None)
         if node_id in consumers:
-            parts = _semantic_projections(inputs["text"], doc, submitted.get("workflow", {}), submitted.get("trial_policy"))
+            if doc is None:
+                # An exact text-only preset is a valid, neutral selection.
+                # No prior document, manual semantic targets or policy trial
+                # may leak into this request. Local callers must declare null.
+                if not is_managed and "document" not in submitted:
+                    raise ValueError("Local semantic Text Box snapshot is missing")
+                if submitted.get("trial_policy") is not None:
+                    raise ValueError("Temporary policy requires a saved semantic document")
+                neutral = dict(version=1, id="text-only", groups=[], anchors=[],
+                               encoder={}, options=dict(enabled=False), include_inline=False)
+                parts = _semantic_projections(inputs["text"], neutral, {})
+            else:
+                parts = _semantic_projections(inputs["text"], doc, submitted.get("workflow", {}), submitted.get("trial_policy"))
             for dest, key, index in consumers[node_id]:
                 dest[key] = parts[index - 1]
 

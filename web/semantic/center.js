@@ -234,14 +234,17 @@ export function mount(node,widget,api,actions) {
 
 `);
   for (const event of ["keydown","pointerdown","wheel"]) root.addEventListener(event,e=>e.stopPropagation());
+  const semanticLinked=()=>!!node.outputs?.slice(1,3).some(output=>output.links?.length);
+  let editorActive=false;
   const dom=node.addDOMWidget("semantic_snapshot","SEMANTIC_CENTER",root,{serialize:true,
-    getMinHeight:()=>node.__semantic?320:36,getHeight:()=>node.__semantic?"100%":"36px"});
+    getMinHeight:()=>editorActive?320:76,getMaxHeight:()=>editorActive?undefined:76,
+    getHeight:()=>editorActive?"100%":76});
   dom.serialize=false;
   dom.serializeValue=()=>{
-    if(!node.__semantic)return undefined;
+    if(!node.__semantic&&!semanticLinked())return undefined;
     const managed=node.inputs?.some(i=>i.name==="state_control"&&i.link!=null);
     const snapshot=actions.snapshot?.() || {};
-    return JSON.stringify({...snapshot,document:managed?undefined:node.__semantic,
+    return JSON.stringify({...snapshot,document:managed?undefined:node.__semantic??null,
       workflow:node.properties.semantic_workflow||{},trial_policy:node.__semanticTrial||undefined});
   };
   const row=p=>element("div",p,null,{className:"row"});
@@ -285,7 +288,7 @@ export function mount(node,widget,api,actions) {
   let separator="\n",rawText="",rawDoc=null,trial=null,trialKind=null,previousTrial=null;
   let trialLabel,trialControls,assignmentHint,groupHeading,showPage,editModeButton;
   let table,advanced,global,report,preview,inspector,modeButton,assignSelectionButton,resolved;
-  let revision=0, latestJob=null, profileKey="";
+  let revision=0, latestJob=null, profileKey="", refreshProfileAvailability=null;
   const jobs=new Map();
   const originalType=widget.type;
   const workflow=()=>node.properties.semantic_workflow??={};
@@ -328,6 +331,7 @@ export function mount(node,widget,api,actions) {
     const saved=persistedCoordinates(str,d,separator);
     rawText=saved.text;rawDoc=saved.doc;node.__semantic=rawDoc;
     actions.change(rawText,rawDoc);
+    refreshProfileAvailability?.();
     stale();
     if (hadTrial || previous.groups!==d.groups || previous.options!==d.options) redraw();
     else if(previous.anchors.length!==d.anchors.length ||
@@ -535,6 +539,7 @@ export function mount(node,widget,api,actions) {
     button(bar,"+ Group",addGroup);
     newName.onkeydown=safe(e=>{if(e.key==="Enter"){e.preventDefault();addGroup();}});
     button(bar,"Solo / restore",()=>{
+      if(!rawDoc)return;
       if(doc.solo && !trial) {
         // Explicit recovery of documents saved by older editors.
         change(d=>{d.groups.forEach(g=>g.enabled=d.solo[g.id]??g.enabled);
@@ -635,6 +640,7 @@ export function mount(node,widget,api,actions) {
       await load(profile.text,next,"Unsaved changes",true);
     },"Restore the complete prompt and group settings");
     const applyPolicy=button(slots,"Apply policy",()=>{
+      if(!rawDoc)throw Error("Load a complete profile or edit semantic settings before applying policy.");
       const saved=selectedProfile();
       if(saved.version!==undefined&&saved.version!==2)throw Error("Unsupported profile version.");
       const profile=saved.version===2?saved.document:saved;
@@ -672,11 +678,14 @@ export function mount(node,widget,api,actions) {
     function syncProfileControls() {
       const profile=node.properties.semantic_profiles?.[profileKey];
       const available=!!profile;
-      overwrite.disabled=applyPolicy.disabled=removeProfile.disabled=!available;
+      overwrite.disabled=removeProfile.disabled=!available;
+      applyPolicy.disabled=!available||!rawDoc;
+      applyPolicy.title=rawDoc?"Preview policy only, leaving the prompt and annotations unchanged":"Load a complete profile or edit semantic settings first";
       loadProfile.disabled=!available||profile.version!==2;
       loadProfile.title=available&&profile.version!==2?"Legacy policy-only profile. Use Apply policy or update it with a complete snapshot.":"Restore the complete prompt and group settings";
     }
     profileList.onchange=safe(()=>{profileKey=profileList.value;syncProfileControls();});
+    refreshProfileAvailability=syncProfileControls;
     refreshProfiles();
     element("small",profiles,"Save as creates a named profile. Load restores the prompt and groups. Apply policy previews guidance only. Profiles are retained with the workflow.");
     const exports=section(inspectPage,"Export legacy syntax");
@@ -713,16 +722,27 @@ export function mount(node,widget,api,actions) {
     const ticket=++serial; revision++;latestJob=null;
     cm?.destroy();cm=null;main.replaceChildren();message.textContent="";
     trial=null;trialKind=null;previousTrial=null;node.__semanticTrial=null;trialLabel=null;trialControls=null;assignmentHint=null;groupHeading=null;
+    refreshProfileAvailability=null;
     menu.open=false;
-    rawText=str;rawDoc=data;separator="\n";
-    node.__semantic=doc=data; text=str;widget.value=str;node.__boxError=false;
-    widget.type=data?"hidden":originalType;widget.hidden=!!data;
-    show(state);assigning=false;invalid=!!doc;
+    rawText=str;rawDoc=data??null;separator="\n";
+    // The editor is a workflow preference, while annotations belong to the
+    // selected preset. A text-only preset must not tear down the editor or
+    // inherit the previous preset's semantic document.
+    if(rawDoc||semanticLinked()||(node.properties.semantic_editor_enabled===undefined&&
+        Object.keys(node.properties.semantic_profiles||{}).length))
+      node.properties.semantic_editor_enabled=true;
+    editorActive=!!(rawDoc||node.properties.semantic_editor_enabled);
+    node.__semantic=rawDoc;
+    doc=rawDoc??(editorActive?{version:1,id:uid(),groups:[],anchors:[],encoder:{},options:{}}:null);
+    text=str;widget.value=str;node.__boxError=false;
+    widget.type=editorActive?"hidden":originalType;widget.hidden=editorActive;
+    show(state);assigning=false;invalid=editorActive;
     toggle.textContent=doc?"Remove semantics":"Semantic mode";
     (doc?menuItems:primaryActions).append(toggle);
-    migrateButton.hidden=!!doc;
+    migrateButton.hidden=editorActive;
+    main.hidden=!editorActive;
     node.setDirtyCanvas?.(true,true);
-    if(!doc)return;
+    if(!editorActive)return;
     if (node.size && node.setSize && (node.size[0]<590 || node.size[1]<650))
       node.setSize([Math.max(node.size[0],640),Math.max(node.size[1],740)]);
     try {
@@ -735,6 +755,7 @@ export function mount(node,widget,api,actions) {
       ({text,doc,separator}=coordinates);
       active=undefined;
       build();invalid=false;
+      if(!rawDoc)message.textContent="Text-only preset · no semantic groups saved. Load a profile or add groups to configure guidance.";
       if(persist)actions.change(str,data);
     } catch(e) {
       if(ticket!==serial)return;
@@ -745,7 +766,7 @@ export function mount(node,widget,api,actions) {
       button(main,"Export document",async()=>navigator.clipboard.writeText(JSON.stringify({text:rawText,semantic_document:rawDoc},null,2)));
       if(/Mixed line endings/.test(String(e)))button(main,"Normalize line endings",async()=>{
         if(!confirm("Normalize line endings to LF? This changes the prompt text and updates all anchors."))return;
-        const copy=clone(rawDoc),map=i=>rawText.slice(0,i).replace(/\r\n?/g,"\n").length;
+        const copy=clone(rawDoc??doc),map=i=>rawText.slice(0,i).replace(/\r\n?/g,"\n").length;
         for(const a of copy.anchors)if(!("phrase" in a)){
           if(rawText[a.from-1]==="\r"&&rawText[a.from]==="\n"||rawText[a.to-1]==="\r"&&rawText[a.to]==="\n")
             throw Error("Annotation splits a line separator. Export the document before removing semantics.");
@@ -788,8 +809,11 @@ export function mount(node,widget,api,actions) {
     if(node.outputs?.slice(1,3).some(output=>output.links?.length))
       throw Error("Disconnect the semantic selection and policy links before removing semantic mode. The downstream nodes will use their manual settings.");
     if(!confirm(invalid?"Remove the unreadable semantic document? Export it first if you need to recover it. The prompt text is kept.":"Remove groups, annotations and guidance from this prompt?"))return;
-    const source=rawText;
-    await load(source,null,"Unsaved changes");actions.change(source,null);
+    const source=rawText, hadDocument=!!rawDoc;
+    node.properties.semantic_editor_enabled=false;
+    node.graph?.change?.();
+    await load(source,null,hadDocument?"Unsaved changes":status.textContent);
+    if(hadDocument)actions.change(source,null);
   });
   const migrateButton=button(primaryActions,"Import nodes",()=>start(true));
   button(menuItems,"Retry",actions.retry);
@@ -847,6 +871,7 @@ export function mount(node,widget,api,actions) {
     };
   }
   return {load,status:show,receipt,invalid:()=>invalid||!!(doc&&rawText!==widget.value),
+    ensureLinked(){if(!editorActive&&semanticLinked())return load(widget.value,null,status.textContent);},
     destroy(){serial++;revision++;jobs.clear();latestJob=null;cm?.destroy();cm=null;node.__semanticTrial=null;root.remove();
       widget.type=originalType;widget.hidden=false;
       if(node.widgets?.includes(dom)) {

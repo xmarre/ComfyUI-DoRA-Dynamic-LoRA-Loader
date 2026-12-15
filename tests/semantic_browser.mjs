@@ -31,14 +31,19 @@ try {
     const {mount}=await import("/center.js");
     const api=new EventTarget();
     api.fetchApi=async()=>({json:async()=>schema});
-    const node={properties:{},addDOMWidget(n,t,root){root.style.width="640px";root.style.height="600px";document.body.append(root);return {};}};
-    const widget={value:"red, __wave__, red"};
+    const node={properties:{},outputs:[{links:[]},{links:[]},{links:[]}],addDOMWidget(n,t,root,options){
+      root.style.width="640px";root.style.height="600px";document.body.append(root);window.layout=options;return {};
+    }};
+    const widget={type:"customtext",value:"red, __wave__, red"};
     const center=mount(node,widget,api,{change:(text,doc)=>{widget.value=text;window.latest={text,doc};window.writes=(window.writes||0)+1;},retry:()=>{}});
     window.center=center;window.node=node;window.widget=widget;
     await center.load(widget.value,null,"Local workflow");
   }, process.argv[2]?JSON.parse(await readFile(process.argv[2],"utf8")):fixture);
   const click=name=>page.getByRole("button",{name,exact:true}).click();
+  assert.equal(await page.evaluate(()=>layout.getMaxHeight()),76);
   await click("Semantic mode");await page.getByRole("textbox",{name:"New group name"}).fill("identity");await click("+ Group");
+  assert.equal(await page.evaluate(()=>layout.getMaxHeight()),undefined);
+  assert.equal(await page.evaluate(()=>widget.hidden),true);
   assert.equal(await page.evaluate(()=>latest.doc.groups[0].name),"identity");
   assert.equal(await page.locator(".editor-page").isVisible(),true);
   assert.equal(await page.locator(".secondary-page").first().isVisible(),false);
@@ -284,6 +289,38 @@ try {
   assert.equal(await picker.locator("option").count(),3);
   assert.equal(await page.evaluate(()=>widget.value),source.text);
   assert.equal(await page.evaluate(()=>writes),legacyWrites);
+  // Preset A (annotated) -> legacy B (no semantic_document) -> A. The
+  // same editor and named profiles must remain available, with no draft
+  // created by selection and no stale group or trial carried into B.
+  const beforeSwitch=await page.evaluate(async()=>{
+    const saved=structuredClone(node.__semantic);
+    const text=widget.value;
+    node.outputs[1].links=[10];node.outputs[2].links=[11];
+    await center.load("legacy prompt, __wave__",null,"Saved");
+    return {saved,text,writes};
+  });
+  assert.equal(await page.locator(".editor-page").isVisible(),true);
+  assert.equal(await page.locator(".group-row:not(.group-head)").count(),0);
+  assert.deepEqual(await page.locator(".cm-line").allTextContents(),["legacy prompt, __wave__"]);
+  assert.deepEqual(await page.evaluate(()=>({document:node.__semantic,trial:node.__semanticTrial,hidden:widget.hidden,writes,invalid:center.invalid()})),
+    {document:null,trial:null,hidden:true,writes:beforeSwitch.writes,invalid:false});
+  assert.equal(await page.evaluate(()=>layout.getMaxHeight()),undefined);
+  await openProfiles();await picker.selectOption(key);
+  assert.equal(await page.getByRole("button",{name:"Load profile",exact:true}).isEnabled(),true);
+  assert.equal(await page.getByRole("button",{name:"Apply policy",exact:true}).isEnabled(),false);
+  await page.evaluate(async ({text,saved})=>center.load(text,saved,"Saved"),beforeSwitch);
+  assert.equal(await page.locator(".group-row:not(.group-head)").count(),2);
+  assert.deepEqual(await page.evaluate(()=>node.__semantic),beforeSwitch.saved);
+  assert.equal(await page.evaluate(()=>writes),beforeSwitch.writes);
+  // Load a named profile straight into a legacy preset; the complete
+  // prompt/document must go through the normal change callback exactly once.
+  await page.evaluate(async()=>center.load("second legacy prompt",null,"Saved"));
+  await openProfiles();await picker.selectOption(key);
+  page.once("dialog",dialog=>dialog.accept());await click("Load profile");
+  assert.equal(await page.evaluate(()=>writes),beforeSwitch.writes+1);
+  assert.equal(await page.evaluate(()=>widget.value),source.text);
+  assert.deepEqual(await page.evaluate(()=>node.__semantic.groups),source.document.groups);
+  assert.deepEqual(await page.evaluate(()=>node.__semantic.anchors),source.document.anchors);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||

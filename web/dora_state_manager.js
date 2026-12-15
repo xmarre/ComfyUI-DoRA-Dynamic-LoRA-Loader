@@ -1886,9 +1886,9 @@ async function prepareStateManagerQueuePayload(promptPayload, queueIndex, total)
       // The selected queued preset may differ when prompt/character wildcarding
       // is enabled. Its exact content is bound in mutateQueuedStateTextBoxes.
       inputs.semantic_snapshot = JSON.stringify({user,workflow});
-    } else if (n.__semantic) {
+    } else {
       inputs.text = extractTextFromNode(n);
-      inputs.semantic_snapshot = JSON.stringify({document:n.__semantic,workflow,trial_policy:n.__semanticTrial||undefined});
+      inputs.semantic_snapshot = JSON.stringify({document:n.__semantic??null,workflow,trial_policy:n.__semanticTrial||undefined});
     }
   }
   validateManagedQueueTextState(promptPayload);
@@ -6213,8 +6213,10 @@ function initializeStateTextNode(node) {
   chainNodeCallback(node, "onAdded", function () {
     queueMicrotask(() => { if (node.graph) { mountCenter(node); restoreBox(node); } });
   });
-  chainNodeCallback(node, "onConnectionsChange", function (_, index) {
-    if (node.inputs?.[index]?.name === "state_control") queueMicrotask(() => restoreBox(node));
+  chainNodeCallback(node, "onConnectionsChange", function (type, index) {
+    if (type !== 2 && node.inputs?.[index]?.name === "state_control") queueMicrotask(() => restoreBox(node));
+    if (type === 2 && (index === 1 || index === 2))
+      queueMicrotask(() => node.__center?.ensureLinked());
     sync();
   });
 
