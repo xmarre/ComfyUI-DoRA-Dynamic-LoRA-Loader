@@ -29,7 +29,7 @@ jobs:
           node-version: "22"
 
       - name: Compile Python sources
-        run: python -m py_compile __init__.py nodes.py runtime_bypass.py state_manager_api.py state_manager_store.py
+        run: python -m py_compile __init__.py nodes.py runtime_bypass.py state_manager_api.py state_manager_store.py state_manager_semantic_document.py
 
       - name: Check frontend JavaScript syntax
         shell: bash
@@ -38,6 +38,9 @@ jobs:
             echo "Checking ${file}"
             node --check "${file}"
           done < <(find web -type f -name '*.js' -print0)
+
+      - name: Check semantic persistence and migration
+        run: node --test tests/test_semantic_persistence.mjs
 
       - name: Run frontend regression tests
         run: node --test tests/test_frontend_state_persistence.mjs tests/test_frontend_widget_compatibility.mjs tests/test_state_manager_frontend.mjs tests/test_state_manager_seed_frontend.mjs tests/test_state_manager_distribution_safe_frontend.mjs
@@ -54,6 +57,28 @@ jobs:
           wheels=(/tmp/dora-loader-wheel/*.whl)
           test "${#wheels[@]}" -eq 1
           echo "Built ${wheels[0]}"
+
+  semantic-editor-browser:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22"
+      - name: Verify pinned semantic editor bundle
+        run: |
+          cd tools/semantic-editor
+          npm ci
+          npm run build
+          git diff --exit-code -- ../../web/semantic/editor.js
+      - name: Install pinned browser test runner
+        run: |
+          npm install --no-save --package-lock=false playwright@1.51.1
+          npx playwright install --with-deps chromium
+      - name: Semantic editor browser interactions
+        run: node tests/semantic_browser.mjs
 
   impact-wildcard-contract:
     name: Impact Pack 8.28.3 · reviewed wildcard contract
