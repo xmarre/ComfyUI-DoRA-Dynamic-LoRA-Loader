@@ -201,9 +201,22 @@ try {
     node.properties.semantic_workflow={execution:"partitioned_spark"};
     return {text,document,writes};
   });
-  const openProfiles=async()=>{await click("Settings");await page.getByText("Profiles and comparison",{exact:true}).click();};
-  await openProfiles();await click("Save profile");
-  assert.deepEqual(await page.evaluate(()=>node.properties.semantic_profiles.$A),{version:2,text:source.text,document:source.document});
+  const openProfiles=async()=>{await click("Settings");};
+  const picker=page.getByRole("combobox",{name:"Saved profiles"});
+  await openProfiles();
+  assert.equal(await picker.locator("option").count(),1);
+  assert.equal(await page.getByRole("button",{name:"Load profile",exact:true}).isEnabled(),false);
+  assert.equal(await page.getByRole("button",{name:"Apply policy",exact:true}).isEnabled(),false);
+  assert.equal(await page.getByRole("button",{name:"Update profile",exact:true}).isEnabled(),false);
+  page.once("dialog",async dialog=>{assert.equal(dialog.type(),"prompt");await dialog.dismiss();});
+  await click("Save as…");
+  assert.equal(await picker.locator("option").count(),1);
+  page.once("dialog",async dialog=>{assert.equal(dialog.type(),"prompt");await dialog.accept("  Portrait – soft light  ");});
+  await click("Save as…");
+  const key="$Portrait – soft light";
+  assert.equal(await picker.inputValue(),key);
+  assert.deepEqual(await page.evaluate(key=>node.properties.semantic_profiles[key],key),{version:2,text:source.text,document:source.document});
+  assert.match(await page.locator(".message").textContent(),/Saved profile/);
   assert.equal(await page.evaluate(()=>writes),source.writes);
   const target=await page.evaluate(async()=>{
     // Simulate reopening the workflow properties, then selecting another preset.
@@ -215,7 +228,18 @@ try {
     await center.load(text,document,"Saved");
     return {text,document,writes};
   });
-  await openProfiles();await click("Apply policy");
+  await openProfiles();
+  await picker.selectOption(key);
+  // A second name must coexist with the first, and a cancelled update
+  // must not replace the first snapshot.
+  page.once("dialog",dialog=>dialog.accept("Alternative"));
+  await click("Save as…");
+  assert.equal(await picker.inputValue(),"$Alternative");
+  assert.equal(await picker.locator("option").count(),3);
+  await picker.selectOption(key);
+  page.once("dialog",dialog=>dialog.dismiss());await click("Update profile");
+  assert.deepEqual(await page.evaluate(key=>node.properties.semantic_profiles[key].document,key),source.document);
+  await click("Apply policy");
   assert.equal(await page.evaluate(()=>widget.value),target.text);
   assert.deepEqual(await page.evaluate(()=>node.__semantic),target.document);
   assert.equal(await page.evaluate(()=>node.__semanticTrial.groups[0].overrides.gain),4);
@@ -230,18 +254,36 @@ try {
   assert.deepEqual(await page.evaluate(()=>latest),{text:source.text,doc:{...source.document,id:target.document.id}});
   assert.equal(await page.evaluate(()=>node.__semanticTrial),null);
   assert.deepEqual(await page.evaluate(()=>node.properties.semantic_workflow),{execution:"partitioned_spark"});
-  assert.deepEqual(await page.evaluate(()=>node.properties.semantic_profiles.$A.document),source.document);
+  assert.deepEqual(await page.evaluate(key=>node.properties.semantic_profiles[key].document,key),source.document);
   assert.equal(await page.locator(".group-row:not(.group-head)").count(),2);
   assert.deepEqual(await page.locator(".cm-line").allTextContents(),["😀 portrait","__wave__, red"]);
   // Legacy profiles continue to apply policy but cannot silently replace text.
-  await page.evaluate(()=>{node.properties.semantic_profiles.$B={groups:[{id:"identity",name:"identity",enabled:true,overrides:{gain:3}}],options:{gain:1},include_inline:true};});
-  await openProfiles();await click("B");await click("Load profile");
-  assert.match(await page.locator(".message").textContent(),/policy only/);
-  assert.equal(await page.evaluate(()=>writes),target.writes+1);
+  await page.evaluate(async()=>{
+    node.properties.semantic_profiles.$B={groups:[{id:"identity",name:"identity",enabled:true,overrides:{gain:3}}],options:{gain:1},include_inline:true};
+    await center.load(widget.value,node.__semantic,"Saved");
+  });
+  await openProfiles();
+  await picker.selectOption("$B");
+  assert.equal(await picker.locator('option[value="$B"]').textContent(),"B (policy only)");
+  assert.equal(await page.getByRole("button",{name:"Load profile",exact:true}).isEnabled(),false);
+  const legacyWrites=await page.evaluate(()=>writes);
+  assert.equal(legacyWrites,target.writes+1);
   await click("Apply policy");
   assert.equal(await page.evaluate(()=>node.__semanticTrial.groups[0].overrides.gain),3);
   assert.equal(await page.evaluate(()=>widget.value),source.text);
-  assert.equal(await page.evaluate(()=>writes),target.writes+1);
+  assert.equal(await page.evaluate(()=>writes),legacyWrites);
+  // Updating an old policy creates a complete snapshot; deleting it leaves
+  // the prompt and other named profiles intact.
+  page.once("dialog",dialog=>dialog.accept());await click("Update profile");
+  assert.equal(await page.evaluate(()=>node.properties.semantic_profiles.$B.version),2);
+  assert.equal(await page.getByRole("button",{name:"Load profile",exact:true}).isEnabled(),true);
+  page.once("dialog",dialog=>dialog.dismiss());await click("Delete profile");
+  assert.equal(await picker.inputValue(),"$B");
+  page.once("dialog",dialog=>dialog.accept());await click("Delete profile");
+  assert.equal(await picker.inputValue(),"");
+  assert.equal(await picker.locator("option").count(),3);
+  assert.equal(await page.evaluate(()=>widget.value),source.text);
+  assert.equal(await page.evaluate(()=>writes),legacyWrites);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||

@@ -285,7 +285,7 @@ export function mount(node,widget,api,actions) {
   let separator="\n",rawText="",rawDoc=null,trial=null,trialKind=null,previousTrial=null;
   let trialLabel,trialControls,assignmentHint,groupHeading,showPage,editModeButton;
   let table,advanced,global,report,preview,inspector,modeButton,assignSelectionButton,resolved;
-  let revision=0, latestJob=null;
+  let revision=0, latestJob=null, profileKey="";
   const jobs=new Map();
   const originalType=widget.type;
   const workflow=()=>node.properties.semantic_workflow??={};
@@ -586,37 +586,41 @@ export function mount(node,widget,api,actions) {
       cm.insert(from,to,query.value);
     });
     global=element("div",settingsPage);
-    const profiles=section(settingsPage,"Profiles and comparison"), slots=row(profiles);
-    const name=input(slots,"text","A",()=>{},{placeholder:"Profile name"});
-    const profileList=element("datalist",slots,null,{id:"profiles"+uid()});
-    name.setAttribute("list",profileList.id);
-    function refreshProfiles() {
-      profileList.replaceChildren();
-      for(const key of Object.keys(node.properties.semantic_profiles||{}).sort())
-        if(key.startsWith("$"))element("option",profileList,null,{value:key.slice(1)});
-    }
-    refreshProfiles();
-    for(const slot of ["A","B","C"])button(slots,slot,()=>name.value=slot);
+    const profiles=section(settingsPage,"Profiles and comparison",true);
+    const pickerRow=row(profiles);
+    const profileList=element("select",pickerRow,null,{ariaLabel:"Saved profiles",style:"flex:1;min-width:120px"});
+    button(pickerRow,"Save as…",()=>{
+      if(doc.solo||trialKind==="solo")throw Error("Restore solo first.");
+      // Native naming dialog avoids relying on text focus inside the graph canvas.
+      const name=window.prompt("Name the new profile", "");
+      if(name===null)return;
+      if(!name.trim())throw Error("Enter a non-empty profile name.");
+      saveProfile("$"+name.trim());
+    },"Save the current prompt and groups under a new name");
+    const slots=row(profiles);
     const selectedProfile=()=>{
       if(doc.solo||trialKind==="solo")throw Error("Restore solo first.");
-      const profile=node.properties.semantic_profiles?.["$"+name.value.trim()];
+      const profile=node.properties.semantic_profiles?.[profileKey];
       if(!profile)throw Error("Select a saved profile.");
       return profile;
     };
-    button(slots,"Save profile",()=>{
+    function saveProfile(key) {
       if(doc.solo||trialKind==="solo")throw Error("Restore solo first.");
-      if(!name.value.trim())throw Error("Name the profile.");
       const profiles=node.properties.semantic_profiles??={};
-      const key="$"+name.value.trim();
-      if(profiles[key]&&!confirm("Replace this profile?"))return;
+      if(Object.hasOwn(profiles,key)&&!confirm("Replace profile “"+key.slice(1)+"”?"))return;
       const snapshot=persistedCoordinates(text,displayed(),separator);
       validate(snapshot.doc,snapshot.text);
       profiles[key]={version:2,text:snapshot.text,document:snapshot.doc};
+      profileKey=key;
       refreshProfiles();
       node.graph?.change?.();
-      message.textContent="Profile saved in workflow. Save the workflow to retain it.";
-    });
-    button(slots,"Load profile",async()=>{
+      message.textContent="Saved profile “"+key.slice(1)+"”. Save the workflow to retain it.";
+    }
+    const overwrite=button(slots,"Update profile",()=>{
+      selectedProfile();
+      saveProfile(profileKey);
+    },"Replace the selected profile with the current prompt and groups");
+    const loadProfile=button(slots,"Load profile",async()=>{
       const profile=selectedProfile();
       if(profile.version!==2)throw Error("This profile stores policy only. Apply policy, commit the trial and save a complete profile to include the prompt.");
       if(typeof profile.text!=="string")throw Error("Invalid profile prompt.");
@@ -630,7 +634,7 @@ export function mount(node,widget,api,actions) {
       if(!confirm("Replace the current prompt, groups, annotations and guidance with this profile? This clears editor undo history and saves to the current preset."))return;
       await load(profile.text,next,"Unsaved changes",true);
     },"Restore the complete prompt and group settings");
-    button(slots,"Apply policy",()=>{
+    const applyPolicy=button(slots,"Apply policy",()=>{
       const saved=selectedProfile();
       if(saved.version!==undefined&&saved.version!==2)throw Error("Unsupported profile version.");
       const profile=saved.version===2?saved.document:saved;
@@ -645,7 +649,36 @@ export function mount(node,widget,api,actions) {
       validate(next,text);setTrial(next,"profile");
       if(unmatched.length)message.textContent="Profile groups not present in this prompt: "+unmatched.join(", ");
     },"Preview policy only, leaving the prompt and annotations unchanged");
-    element("small",profiles,"Load restores the complete prompt and groups. Apply policy previews guidance on the current prompt.");
+    const removeProfile=button(slots,"Delete profile",()=>{
+      const library=node.properties.semantic_profiles;
+      if(!profileKey||!library||!Object.hasOwn(library,profileKey))throw Error("Select a saved profile.");
+      if(!confirm("Delete profile “"+profileKey.slice(1)+"”? The current prompt is unchanged."))return;
+      delete library[profileKey];
+      profileKey="";
+      refreshProfiles();
+      node.graph?.change?.();
+      message.textContent="Profile deleted. Save the workflow to retain the change.";
+    });
+    function refreshProfiles() {
+      const library=node.properties.semantic_profiles||{};
+      const keys=Object.keys(library).filter(key=>key.startsWith("$")&&key.length>1).sort((a,b)=>a.localeCompare(b));
+      if(!keys.includes(profileKey))profileKey="";
+      profileList.replaceChildren();
+      element("option",profileList,keys.length?"Select a saved profile…":"No saved profiles",{value:""});
+      for(const key of keys)element("option",profileList,key.slice(1)+(library[key]?.version===2?"":" (policy only)"),{value:key});
+      profileList.value=profileKey;
+      syncProfileControls();
+    }
+    function syncProfileControls() {
+      const profile=node.properties.semantic_profiles?.[profileKey];
+      const available=!!profile;
+      overwrite.disabled=applyPolicy.disabled=removeProfile.disabled=!available;
+      loadProfile.disabled=!available||profile.version!==2;
+      loadProfile.title=available&&profile.version!==2?"Legacy policy-only profile. Use Apply policy or update it with a complete snapshot.":"Restore the complete prompt and group settings";
+    }
+    profileList.onchange=safe(()=>{profileKey=profileList.value;syncProfileControls();});
+    refreshProfiles();
+    element("small",profiles,"Save as creates a named profile. Load restores the prompt and groups. Apply policy previews guidance only. Profiles are retained with the workflow.");
     const exports=section(inspectPage,"Export legacy syntax");
     element("small",exports,"Legacy text loses exact occurrence positions. Use the structured workflow for replay.");
     for(const key of ["targets","overrides"])button(exports,"Copy "+key,async()=>{
