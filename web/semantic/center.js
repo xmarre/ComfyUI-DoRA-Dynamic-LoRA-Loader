@@ -588,19 +588,53 @@ export function mount(node,widget,api,actions) {
     global=element("div",settingsPage);
     const profiles=section(settingsPage,"Profiles and comparison"), slots=row(profiles);
     const name=input(slots,"text","A",()=>{},{placeholder:"Profile name"});
+    const profileList=element("datalist",slots,null,{id:"profiles"+uid()});
+    name.setAttribute("list",profileList.id);
+    function refreshProfiles() {
+      profileList.replaceChildren();
+      for(const key of Object.keys(node.properties.semantic_profiles||{}).sort())
+        if(key.startsWith("$"))element("option",profileList,null,{value:key.slice(1)});
+    }
+    refreshProfiles();
     for(const slot of ["A","B","C"])button(slots,slot,()=>name.value=slot);
+    const selectedProfile=()=>{
+      if(doc.solo||trialKind==="solo")throw Error("Restore solo first.");
+      const profile=node.properties.semantic_profiles?.["$"+name.value.trim()];
+      if(!profile)throw Error("Select a saved profile.");
+      return profile;
+    };
     button(slots,"Save profile",()=>{
       if(doc.solo||trialKind==="solo")throw Error("Restore solo first.");
       if(!name.value.trim())throw Error("Name the profile.");
       const profiles=node.properties.semantic_profiles??={};
       const key="$"+name.value.trim();
       if(profiles[key]&&!confirm("Replace this profile?"))return;
-      profiles[key]=clone({groups:displayed().groups,options:displayed().options,include_inline:displayed().include_inline??true});
+      const snapshot=persistedCoordinates(text,displayed(),separator);
+      validate(snapshot.doc,snapshot.text);
+      profiles[key]={version:2,text:snapshot.text,document:snapshot.doc};
+      refreshProfiles();
       node.graph?.change?.();
+      message.textContent="Profile saved in workflow. Save the workflow to retain it.";
     });
-    button(slots,"Apply",()=>{
-      const profile=node.properties.semantic_profiles?.["$"+name.value.trim()];
-      if(!profile||doc.solo||trialKind==="solo")throw Error("Select a saved profile and restore solo first.");
+    button(slots,"Load profile",async()=>{
+      const profile=selectedProfile();
+      if(profile.version!==2)throw Error("This profile stores policy only. Apply policy, commit the trial and save a complete profile to include the prompt.");
+      if(typeof profile.text!=="string")throw Error("Invalid profile prompt.");
+      const next=clone(profile.document);
+      validate(next,profile.text);
+      if(next.solo)throw Error("Profile contains an unsupported solo state.");
+      // Keep the destination document identity; group/anchor identities and
+      // ranges belong to the snapshot. Do not share clipboard identity across boxes.
+      next.id=doc.id;
+      editorCoordinates(profile.text,next);
+      if(!confirm("Replace the current prompt, groups, annotations and guidance with this profile? This clears editor undo history and saves to the current preset."))return;
+      await load(profile.text,next,"Unsaved changes",true);
+    },"Restore the complete prompt and group settings");
+    button(slots,"Apply policy",()=>{
+      const saved=selectedProfile();
+      if(saved.version!==undefined&&saved.version!==2)throw Error("Unsupported profile version.");
+      const profile=saved.version===2?saved.document:saved;
+      if(saved.version===2)validate(profile,saved.text);
       const next=clone(doc),unmatched=[];
       next.options=clone(profile.options);next.include_inline=profile.include_inline??doc.include_inline??true;
       for(const item of profile.groups) {
@@ -610,7 +644,8 @@ export function mount(node,widget,api,actions) {
       }
       validate(next,text);setTrial(next,"profile");
       if(unmatched.length)message.textContent="Profile groups not present in this prompt: "+unmatched.join(", ");
-    });
+    },"Preview policy only, leaving the prompt and annotations unchanged");
+    element("small",profiles,"Load restores the complete prompt and groups. Apply policy previews guidance on the current prompt.");
     const exports=section(inspectPage,"Export legacy syntax");
     element("small",exports,"Legacy text loses exact occurrence positions. Use the structured workflow for replay.");
     for(const key of ["targets","overrides"])button(exports,"Copy "+key,async()=>{
@@ -641,7 +676,7 @@ export function mount(node,widget,api,actions) {
     }));
     return schema;
   }
-  async function load(str,data,state) {
+  async function load(str,data,state,persist=false) {
     const ticket=++serial; revision++;latestJob=null;
     cm?.destroy();cm=null;main.replaceChildren();message.textContent="";
     trial=null;trialKind=null;previousTrial=null;node.__semanticTrial=null;trialLabel=null;trialControls=null;assignmentHint=null;groupHeading=null;
@@ -660,11 +695,14 @@ export function mount(node,widget,api,actions) {
     try {
       validate(doc,str);
       const coordinates=editorCoordinates(str,doc);
-      await schemas();
+      // A profile load starts from the mounted editor, so its schema is
+      // already available. Restore and publish the draft without an await gap.
+      if(!schema)await schemas();
       if(ticket!==serial)return;
       ({text,doc,separator}=coordinates);
       active=undefined;
       build();invalid=false;
+      if(persist)actions.change(str,data);
     } catch(e) {
       if(ticket!==serial)return;
       cm?.destroy();cm=null;main.replaceChildren();error(e);

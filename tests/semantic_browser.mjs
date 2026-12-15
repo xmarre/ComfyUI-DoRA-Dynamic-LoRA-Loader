@@ -187,6 +187,61 @@ try {
   await click("action · 1");
   assert.equal(await page.locator(".group-select[aria-pressed=true]").textContent(),"action · 1");
   if(process.env.SEMANTIC_SCREENSHOT)await page.locator(".dsm-semantic").screenshot({path:process.env.SEMANTIC_SCREENSHOT});
+  // A complete profile carries exact text, ranges and authoring settings.
+  const source=await page.evaluate(async()=>{
+    const text="😀 portrait\r\n__wave__, red";
+    const document={version:1,id:"profile-source",groups:[
+      {id:"identity",name:"identity",enabled:false,color:"#abcdef",overrides:{gain:4,stage:"planner_only"}},
+      {id:"lighting",name:"lighting",enabled:true,color:"#123456",overrides:{strength:-1}}
+    ],anchors:[
+      {id:"selected",group:"identity",mode:"selected",from:text.indexOf("__wave__"),to:text.indexOf("__wave__")+8},
+      {id:"dynamic",group:"lighting",mode:"all",phrase:"red"}
+    ],encoder:{case_sensitive:false,counterfactual_groups:"identity"},options:{gain:2,stage_scope:"planner_only"},include_inline:false};
+    await center.load(text,document,"Saved");
+    node.properties.semantic_workflow={execution:"partitioned_spark"};
+    return {text,document,writes};
+  });
+  const openProfiles=async()=>{await click("Settings");await page.getByText("Profiles and comparison",{exact:true}).click();};
+  await openProfiles();await click("Save profile");
+  assert.deepEqual(await page.evaluate(()=>node.properties.semantic_profiles.$A),{version:2,text:source.text,document:source.document});
+  assert.equal(await page.evaluate(()=>writes),source.writes);
+  const target=await page.evaluate(async()=>{
+    // Simulate reopening the workflow properties, then selecting another preset.
+    node.properties=JSON.parse(JSON.stringify(node.properties));
+    const text="blue";
+    const document={version:1,id:"profile-destination",groups:[
+      {id:"other",name:"identity",enabled:true,color:"#fedcba",overrides:{gain:1}}
+    ],anchors:[{id:"blue",group:"other",mode:"selected",from:0,to:4}],encoder:{},options:{},include_inline:true};
+    await center.load(text,document,"Saved");
+    return {text,document,writes};
+  });
+  await openProfiles();await click("Apply policy");
+  assert.equal(await page.evaluate(()=>widget.value),target.text);
+  assert.deepEqual(await page.evaluate(()=>node.__semantic),target.document);
+  assert.equal(await page.evaluate(()=>node.__semanticTrial.groups[0].overrides.gain),4);
+  assert.equal(await page.evaluate(()=>writes),target.writes);
+  // Cancelled replacement must retain the current prompt and trial.
+  page.once("dialog",dialog=>dialog.dismiss());await click("Load profile");
+  assert.equal(await page.evaluate(()=>widget.value),target.text);
+  assert.equal(await page.evaluate(()=>node.__semanticTrial.groups[0].overrides.gain),4);
+  assert.equal(await page.evaluate(()=>writes),target.writes);
+  page.once("dialog",dialog=>dialog.accept());await click("Load profile");
+  await page.waitForFunction(count=>writes===count+1,target.writes);
+  assert.deepEqual(await page.evaluate(()=>latest),{text:source.text,doc:{...source.document,id:target.document.id}});
+  assert.equal(await page.evaluate(()=>node.__semanticTrial),null);
+  assert.deepEqual(await page.evaluate(()=>node.properties.semantic_workflow),{execution:"partitioned_spark"});
+  assert.deepEqual(await page.evaluate(()=>node.properties.semantic_profiles.$A.document),source.document);
+  assert.equal(await page.locator(".group-row:not(.group-head)").count(),2);
+  assert.deepEqual(await page.locator(".cm-line").allTextContents(),["😀 portrait","__wave__, red"]);
+  // Legacy profiles continue to apply policy but cannot silently replace text.
+  await page.evaluate(()=>{node.properties.semantic_profiles.$B={groups:[{id:"identity",name:"identity",enabled:true,overrides:{gain:3}}],options:{gain:1},include_inline:true};});
+  await openProfiles();await click("B");await click("Load profile");
+  assert.match(await page.locator(".message").textContent(),/policy only/);
+  assert.equal(await page.evaluate(()=>writes),target.writes+1);
+  await click("Apply policy");
+  assert.equal(await page.evaluate(()=>node.__semanticTrial.groups[0].overrides.gain),3);
+  assert.equal(await page.evaluate(()=>widget.value),source.text);
+  assert.equal(await page.evaluate(()=>writes),target.writes+1);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||
