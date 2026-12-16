@@ -793,8 +793,17 @@ export function mount(node,widget,api,actions) {
         const id=nodes.length===1?nodes[0].id:prompt(type+" node ID ("+nodes.map(n=>n.id).join(", ")+")");
         const selected=nodes.find(n=>String(n.id)===String(id));
         if(!selected)throw Error("Select an existing "+type);
-        if(selected.inputs?.some(i=>i.link!=null && (i.widget&&i.name!=="text"||i.name.startsWith("semantic_")&&i.name!=="semantic_conditioning")))
-          throw Error("Review externally driven controls before import. Legacy settings retained.");
+        for(const input of selected.inputs||[]) {
+          if(input.link==null)continue;
+          const slot=input.name==="semantic_selection"?1:input.name==="semantic_policy"?2:null;
+          if(slot!==null) {
+            const link=node.graph.getLink?.(input.link)??node.graph.links?.get?.(input.link)??node.graph.links?.[input.link];
+            if(link&&String(link.origin_id)===String(node.id)&&link.origin_slot===slot)continue;
+            throw Error("Cannot import "+type+": "+input.name+" is supplied by another source. Legacy settings retained.");
+          }
+          if(input.widget&&input.name!=="text")
+            throw Error("Cannot import "+type+": "+input.name+" is externally driven. Legacy settings retained.");
+        }
         return values(selected);
       });
       d=migrate(d,source,...pair);

@@ -363,6 +363,29 @@ try {
   assert.equal(await page.evaluate(()=>widget.value),source.text);
   assert.deepEqual(await page.evaluate(()=>node.__semantic.groups),source.document.groups);
   assert.deepEqual(await page.evaluate(()=>node.__semantic.anchors),source.document.anchors);
+  // Import legacy controls while the destination box already owns both semantic links.
+  await page.evaluate(async()=>{
+    await center.load("red, __wave__",null,"Saved");
+    const enc={id:31,comfyClass:"Krea2SemanticTextEncode",widgets:[{name:"targets",value:"color: red"}],
+      inputs:[{name:"wildcard_provenance",link:40},{name:"semantic_selection",link:41}]};
+    const guide={id:32,comfyClass:"Krea2TokenGuidance",widgets:[{name:"gain",value:2}],
+      inputs:[{name:"semantic_conditioning",link:42},{name:"semantic_policy",link:43}]};
+    node.graph={_nodes:[node,enc,guide],links:{41:{origin_id:node.id,origin_slot:1},43:{origin_id:999,origin_slot:2}}};
+    window.importGuide=guide;
+  });
+  const importWrites=await page.evaluate(()=>writes);
+  await click("Import existing targets");
+  assert.match(await page.locator(".message").textContent(),/semantic_policy is supplied by another source/);
+  assert.equal(await page.evaluate(()=>writes),importWrites);
+  await page.evaluate(()=>{node.graph.links[43].origin_id=node.id;importGuide.inputs.push({name:"gain",link:44,widget:{name:"gain"}});});
+  await click("Import existing targets");
+  assert.match(await page.locator(".message").textContent(),/gain is externally driven/);
+  assert.equal(await page.evaluate(()=>writes),importWrites);
+  await page.evaluate(()=>importGuide.inputs.pop());
+  page.once("dialog",dialog=>dialog.accept());await click("Import existing targets");
+  assert.equal(await page.evaluate(()=>writes),importWrites+1);
+  assert.equal(await page.evaluate(()=>node.__semantic.groups[0].name),"color");
+  assert.equal(await page.evaluate(()=>node.__semantic.options.gain),2);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||
