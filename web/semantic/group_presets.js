@@ -4,6 +4,7 @@ const uid = () => crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(
 const ranged = a => a.phrase==null;
 const before = (text,i) => i>0 ? Array.from(text.slice(Math.max(0,i-2),i)).at(-1) : "";
 const after = (text,i) => i<text.length ? String.fromCodePoint(text.codePointAt(i)) : "";
+const wordChar = c => /[\p{L}\p{N}_]/u.test(c || "");
 const byText = (a,b) => a.from-b.from || a.to-b.to;
 
 function trimmed(text,a) {
@@ -29,7 +30,7 @@ function occupied(anchors,id) {
   const result=[];
   for(const {from,to} of anchors.filter(a=>a.group===id&&ranged(a)).sort(byText)) {
     const last=result.at(-1);
-    if(last&&from<last.to)last.to=Math.max(last.to,to);
+    if(last&&from<=last.to)last.to=Math.max(last.to,to);
     else result.push({from,to});
   }
   return result;
@@ -44,7 +45,7 @@ export function captureGroup(text,doc,id) {
 }
 
 // Shared memberships only count for groups that exist in this prompt.
-function signature(fragments,doc,name) {
+export function signature(fragments,doc,name) {
   const names=new Set(doc.groups.map(g=>g.name));
   return JSON.stringify(fragments.map(normalizeFragment).map(f=>[f.text,[...new Set(f.marks
     .filter(m=>m.group==null||names.has(m.group))
@@ -58,7 +59,7 @@ export function presetState(text,doc,group,library) {
   if(!current.length)return {own,current,active:null,edited:null};
   const key=signature(current,doc,group.name);
   const same=p=>signature(p.fragments,doc,group.name)===key;
-  const active=linked&&same(linked)?linked:own.find(same)??null;
+  const active=linked?(same(linked)?linked:null):(own.find(same)??null);
   return {own,current,active,edited:active?null:linked??null};
 }
 
@@ -94,6 +95,9 @@ export function swapGroup(text,source,id,fragments,presetId) {
   }
   fragments=fragments.map(normalizeFragment);
   const slots=(source.slots||[]).map(s=>({...s})).sort((a,b)=>a.from-b.from);
+  const slotWithin=new Set(slots.filter(s=>s.group===id).flatMap(s=>s.within||[]));
+  const surrounding=new Set(anchors.filter(a=>ranged(a)&&a.group!==id&&own.some(o=>a.from<o.to&&a.to>o.from)&&
+    (!own.some(o=>a.from>=o.from&&a.to<=o.to)||slotWithin.has(a.id))).map(a=>a.id));
 
   function splice(from,to,insert,slot=null) {
     changes.push({from,to,insert});
@@ -105,7 +109,7 @@ export function swapGroup(text,source,id,fragments,presetId) {
       if(a.to>=to&&a.to>from)a.to+=shift;
       else if(a.to>from)a.to=from;
     };
-    anchors=anchors.filter(a=>!ranged(a)||from===to||a.from<from||a.to>to);
+    anchors=anchors.filter(a=>!ranged(a)||from===to||a.from<from||a.to>to||(insert!==""&&surrounding.has(a.id)));
     for(const a of anchors)if(ranged(a))move(a);
     for(const p of placed)move(p);
     slots.forEach((s,i)=>{
@@ -126,7 +130,7 @@ export function swapGroup(text,source,id,fragments,presetId) {
     }
   }
   function vacate({from,to}) {
-    const around=(low,high)=>anchors.filter(a=>ranged(a)&&a.from<=low&&a.to>=high&&(a.from<from||a.to>to)).map(a=>a.id);
+    const around=(low,high)=>anchors.filter(a=>ranged(a)&&a.from<=low&&a.to>=high&&(a.from<from||a.to>to||surrounding.has(a.id))).map(a=>a.id);
     // Never take a separator that belongs to another annotation, unless enough
     // of that annotation remains around the group text.
     const free=(a,b)=>{
@@ -151,9 +155,15 @@ export function swapGroup(text,source,id,fragments,presetId) {
     slots.splice(index,0,slot);
   }
   function fill(slot,fragment) {
-    const at=slot.from, prev=before(text,at), next=after(text,at);
-    let lead=slot.before, trail=slot.after;
-    if(prev!==slot.prev||next!==slot.next) {
+    let at=slot.from, prev=before(text,at), next=after(text,at);
+    const stale=slot.prev!=null&&slot.next!=null&&!(wordChar(slot.prev)&&wordChar(slot.next))&&
+      wordChar(prev)&&wordChar(next)&&(prev!==slot.prev||next!==slot.next);
+    if(stale) {
+      at=text.trimEnd().length;
+      prev=before(text,at);next=after(text,at);
+    }
+    let lead=stale?"":slot.before, trail=stale?"":slot.after;
+    if(stale||prev!==slot.prev||next!==slot.next) {
       const separator=slot.before||slot.after||", ";
       lead=!prev||/[\s;:([{|]/.test(prev)||/^\s*,/.test(fragment.text)?"":
         prev===","?(/\s$/.test(separator)?" ":""):
@@ -163,7 +173,7 @@ export function swapGroup(text,source,id,fragments,presetId) {
     splice(at,at,lead+fragment.text+trail,slot);
     slots.splice(slots.indexOf(slot),1);
     const from=at+lead.length, to=from+fragment.text.length;
-    for(const a of anchors)if(slot.within?.includes(a.id)&&ranged(a)&&a.from<=to+trail.length&&a.to>=at) {
+    if(!stale)for(const a of anchors)if(slot.within?.includes(a.id)&&ranged(a)&&a.from<=to+trail.length&&a.to>=at) {
       const all=slot.across?.includes(a.id);
       a.from=Math.min(a.from,all?at:from);a.to=Math.max(a.to,all?to+trail.length:to);
     }

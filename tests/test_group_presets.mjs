@@ -216,3 +216,41 @@ test("the library client keeps the newest response and refreshes after a conflic
   assert.match(client.error,/Restart ComfyUI/);
   assert.deepEqual(client.presets,["c"]);
 });
+
+test("surrounding multi-region and abutting annotations survive fragment changes cleanly",()=>{
+  const text="X, A, B, Y";
+  const doc={version:1,id:"d",encoder:{},options:{},groups:[group("camera"),group("light")],anchors:[
+    {id:"c1",group:"camera",mode:"selected",from:3,to:4},
+    {id:"c2",group:"camera",mode:"selected",from:6,to:7},
+    {id:"l1",group:"light",mode:"selected",from:3,to:7},
+  ]};
+  const saved=captureGroup(text,doc,"camera");
+  const single=swap({text,doc},"camera",whole("NEW"),"new");
+  assert.deepEqual(single.doc.anchors.filter(a=>a.group==="light").map(a=>single.text.slice(a.from,a.to)),["NEW"]);
+  const back=swap(single,"camera",saved,"orig");
+  assert.equal(back.text,text);
+  assert.deepEqual(back.doc.anchors.filter(a=>a.group==="light").map(a=>back.text.slice(a.from,a.to)),["A, B"]);
+
+  const adjDoc={version:1,id:"d2",encoder:{},options:{},groups:[group("camera"),group("light")],anchors:[
+    {id:"c1",group:"camera",mode:"selected",from:0,to:1},
+    {id:"c2",group:"camera",mode:"selected",from:1,to:2},
+    {id:"l1",group:"light",mode:"selected",from:0,to:2},
+  ]};
+  const adjSaved=captureGroup("AB",adjDoc,"camera");
+  const adjSingle=swap({text:"AB",doc:adjDoc},"camera",whole("X"),"x");
+  const adjBack=swap(adjSingle,"camera",adjSaved,"orig");
+  assert.equal(adjBack.text,"AB");
+  assert.deepEqual(adjBack.doc.anchors.filter(a=>a.group==="light").map(a=>adjBack.text.slice(a.from,a.to)),["AB"]);
+});
+
+test("edited linked preset stays linked to itself even when matching another preset text",()=>{
+  const doc={version:1,id:"d",encoder:{},options:{},groups:[group("camera",{preset:"p_dark"})],
+    anchors:[{id:"a1",group:"camera",mode:"selected",from:0,to:6}]};
+  const lib=[
+    {id:"p_dark",group:"camera",name:"Dark",fragments:whole("dark")},
+    {id:"p_bright",group:"camera",name:"Bright",fragments:whole("bright")},
+  ];
+  const st=presetState("bright",doc,doc.groups[0],lib);
+  assert.equal(st.active,null);
+  assert.equal(st.edited?.id,"p_dark");
+});

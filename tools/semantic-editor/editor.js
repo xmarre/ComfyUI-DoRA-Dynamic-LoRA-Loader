@@ -40,6 +40,10 @@ export function unit(text, from, to = from) {
   return [spans.containing(from).index,last.index+last.segment.length];
 }
 
+const word = c => /[\p{L}\p{N}_]/u.test(c || "");
+const charBefore = (d, i) => i > 0 ? Array.from(d.sliceString(Math.max(0, i - 2), i)).at(-1) : "";
+const charAfter = (d, i) => i < d.length ? String.fromCodePoint(d.sliceString(i, Math.min(d.length, i + 2)).codePointAt(0)) : "";
+
 function remap(doc, tr) {
   const anchors = [];
   for (const a of doc.anchors) {
@@ -63,7 +67,28 @@ function remap(doc, tr) {
     if (from < to) anchors.push({...a,from,to});
   }
   if (!doc.slots) return {...doc,anchors};
-  return {...doc,anchors,slots:doc.slots.map(s=>({...s,from:tr.changes.mapPos(s.from,-1)}))};
+  const slots = [];
+  for (const slot of doc.slots) {
+    let stale = false;
+    tr.changes.iterChangedRanges((l,r,s,t) => {
+      if ((l < slot.from && r > slot.from) ||
+          (l === 0 && r === tr.startState.doc.length && r > l) ||
+          (!slot.next && l < slot.from && r === slot.from && s === t)) stale = true;
+    });
+    if (stale) continue;
+    const from = tr.changes.mapPos(slot.from, -1);
+    const p = charBefore(tr.newDoc, from), n = charAfter(tr.newDoc, from);
+    if (slot.prev != null && slot.next != null &&
+        ((p !== slot.prev && n !== slot.next) ||
+         (!(word(slot.prev) && word(slot.next)) && word(p) && word(n) && (p !== slot.prev || n !== slot.next))))
+      continue;
+    slots.push({...slot, from});
+  }
+  if (!slots.length) {
+    const {slots: _, ...rest} = doc;
+    return {...rest, anchors};
+  }
+  return {...doc, anchors, slots};
 }
 
 function marks(state, doc) {

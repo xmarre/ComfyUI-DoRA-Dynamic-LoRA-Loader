@@ -102,17 +102,23 @@ class GroupPresetStore:
             return {"version": self.VERSION, "revision": 0, "presets": []}
         except ValueError as exc:
             raise InvalidStateLibrary(f"Group presets are unreadable. The file was left unchanged: {self.path}") from exc
-        if not isinstance(document, dict) or document.get("version") != self.VERSION:
+        if not isinstance(document, dict) or type(document.get("version")) is not int or document["version"] != self.VERSION:
             raise InvalidStateLibrary(f"Unsupported group preset file. The file was left unchanged: {self.path}")
         try:
+            doc_rev = document["revision"]
+            if type(doc_rev) is not int or doc_rev < 0:
+                raise ValueError("invalid library revision")
             presets, ids = [], set()
             for raw in document["presets"]:
                 if not isinstance(raw["id"], str) or not raw["id"] or raw["id"] in ids:
                     raise ValueError("duplicate or invalid preset identity")
+                rev = raw["revision"]
+                if type(rev) is not int or rev < 1:
+                    raise ValueError("invalid preset revision")
                 ids.add(raw["id"])
-                presets.append({"id": raw["id"], "revision": int(raw["revision"]), "group": _group(raw["group"]),
+                presets.append({"id": raw["id"], "revision": rev, "group": _group(raw["group"]),
                                 "name": _name(raw["name"]), "fragments": _fragments(raw["fragments"])})
-            return {"version": self.VERSION, "revision": int(document["revision"]), "presets": presets}
+            return {"version": self.VERSION, "revision": doc_rev, "presets": presets}
         except (KeyError, TypeError, ValueError) as exc:
             raise InvalidStateLibrary(
                 f"Group presets are malformed. The file was left unchanged: {self.path}") from exc

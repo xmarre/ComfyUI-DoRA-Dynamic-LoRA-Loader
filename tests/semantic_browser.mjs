@@ -561,6 +561,60 @@ try {
   await click("Prompt");
   assert.equal(await shown(),"Custom text");
   assert.equal(await page.evaluate(()=>writes===guardedWrites),true);
+  // Keyboard focus stays on the preset <select> across preset switches.
+  await camera.focus();
+  page.once("dialog",d=>d.accept());
+  await camera.selectOption({label:"Dark"});
+  assert.equal(await shown(),"Dark");
+  assert.equal(await page.evaluate(()=>document.activeElement?.getAttribute("aria-label")),"Preset for camera");
+  // Duplicate-text Save as links the newly created preset rather than staying on Dark.
+  page.once("dialog",d=>d.accept("ZetaDark"));
+  await camera.selectOption("save");
+  await page.waitForFunction(()=>presetLibrary.presets.some(p=>p.name==="ZetaDark"));
+  assert.equal(await shown(),"ZetaDark");
+  // Typing next to an emptied group slot must invalidate it rather than splitting a word.
+  await page.evaluate(()=>center.load("portrait, ARRI",{version:1,id:"split",encoder:{},options:{},
+    groups:[{id:"camera",name:"camera",color:"#ed82ae",enabled:true,overrides:{}}],
+    anchors:[{id:"a1",group:"camera",mode:"selected",from:10,to:14}]},"Saved"));
+  page.once("dialog",d=>d.accept());
+  await camera.selectOption({label:"None"});
+  await content.focus();await page.keyboard.press("Control+End");await page.keyboard.insertText("s");
+  await camera.selectOption({label:"Dark"});
+  assert.equal(await prompt(),"portraits, ARRI dark, low-key");
+  // Concurrent rename while editing must surface 409 conflict instead of overwriting remote name.
+  await camera.selectOption("manage");
+  const darkRename=panel.getByRole("textbox",{name:"Preset name",exact:true}).first();
+  await darkRename.fill("LocalRename");
+  await page.evaluate(()=>{
+    const p=presetLibrary.presets.find(x=>x.name==="Dark");
+    p.name="RemoteRename";p.revision++;presetLibrary.revision++;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForTimeout(50);
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(()=>/changed elsewhere/.test(document.querySelector(".message")?.textContent||""));
+  assert.equal(await page.evaluate(()=>presetLibrary.presets.some(p=>p.name==="RemoteRename")),true);
+  await click("Prompt");
+  // Dynamic phrase inside an emptied counterfactual group must reject the switch before execution.
+  await page.evaluate(()=>{
+    window.dycfBefore=writes;
+    return center.load("portrait, ARRI dark",{version:1,id:"dycf",
+      encoder:{counterfactual:"remove",counterfactual_groups:"camera,lighting"},options:{},
+      groups:[{id:"camera",name:"camera",color:"#ed82ae",enabled:true,overrides:{}},
+              {id:"lighting",name:"lighting",color:"#f6b95b",enabled:true,overrides:{}}],
+      anchors:[{id:"c1",group:"camera",mode:"selected",from:10,to:19},
+               {id:"l1",group:"lighting",mode:"all",phrase:"ARRI"}]},"Saved");
+  });
+  await camera.selectOption({label:"None"});
+  assert.match(await page.locator(".message").first().textContent(),/Counterfactual editing needs/);
+  assert.equal(await page.evaluate(()=>widget.value),"portrait, ARRI dark");
+  assert.equal(await page.evaluate(()=>writes===dycfBefore),true);
+  // Orphaned slots from a deleted group must heal on load rather than breaking the group UI.
+  await page.evaluate(()=>center.load("portrait, soft light",{version:1,id:"orph",encoder:{},options:{},
+    groups:[{id:"lighting",name:"lighting",color:"#f6b95b",enabled:true,overrides:{}}],
+    anchors:[{id:"l1",group:"lighting",mode:"selected",from:10,to:20}],
+    slots:[{group:"deleted_cam",from:8,before:", ",after:"",prev:"t",next:","}],slots_text:"stub"},"Saved"));
+  assert.equal(await page.locator(".group-row:not(.group-head)").count(),1);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||

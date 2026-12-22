@@ -69,6 +69,10 @@ def test_invalid_presets_never_reach_the_file(modules, tmp_path, group, name, fr
 
 
 @pytest.mark.parametrize("content", ["{", "[]", '{"version":2,"revision":1,"presets":[]}',
+                                     '{"version":true,"revision":1,"presets":[]}',
+                                     '{"version":1,"revision":true,"presets":[]}',
+                                     '{"version":1,"revision":-1,"presets":[]}',
+                                     '{"version":1,"revision":1.5,"presets":[]}',
                                      '{"version":1,"revision":1,"presets":[{"id":"x"}]}'])
 def test_unreadable_preset_file_is_preserved(modules, tmp_path, content):
     path = tmp_path / "group-presets.json"
