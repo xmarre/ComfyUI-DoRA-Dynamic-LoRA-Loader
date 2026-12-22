@@ -1,5 +1,5 @@
 import {editor,unit} from "./editor.js";
-import {captureGroup,groupPresetClient,presetState,signature,swapGroup,textStamp} from "./group_presets.js";
+import {captureGroup,groupPresetClient,presetState,resolvesPhrase,signature,swapGroup,textStamp} from "./group_presets.js";
 
 const uid = () => crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(4)).join("-");
 const colors = ["#76c9ff","#f6b95b","#92dd9e","#ed82ae","#b7a3ff","#61daca"];
@@ -64,10 +64,7 @@ function validate(doc,text) {
         throw Error("Invalid UTF-16 annotation boundary.");
     }
   }
-  if(doc.slots!==undefined&&(!Array.isArray(doc.slots)||doc.slots.some(s=>!s||!ids.has(s.group)||
-      !Number.isInteger(s.from)||s.from<0||["before","after","prev","next"].some(k=>typeof s[k]!=="string")||
-      [s.within,s.across].some(v=>v!==undefined&&(!Array.isArray(v)||v.some(x=>typeof x!=="string"))))))
-    throw Error("Invalid vacant preset position.");
+
 }
 
 // CodeMirror edits LF coordinates. Preserve a uniform original line separator
@@ -324,19 +321,6 @@ export function mount(node,widget,api,actions) {
   const displayed=()=>trial||doc;
   const get=()=>displayed().groups.find(g=>g.id===active);
   const groupShape=groups=>groups.map(({preset:_,...rest})=>rest);
-  const wordBoundary=/[\p{L}\p{N}_]/u;
-  function resolvesPhrase(t,phrase,encoder) {
-    const flags=encoder?.case_sensitive===false?"giu":"gu";
-    const pattern=phrase.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
-    for(const m of t.matchAll(new RegExp(pattern,flags))) {
-      const end=m.index+m[0].length;
-      if(encoder?.whole_word!==false&&
-          ((wordBoundary.test(phrase[0]||"")&&wordBoundary.test(t[m.index-1]||""))||
-           (wordBoundary.test(phrase.at(-1)||"")&&wordBoundary.test(t[end]||"")))) continue;
-      return true;
-    }
-    return false;
-  }
   const change=fn=>{
     const d=clone(displayed());fn(d,d.groups.find(g=>g.id===active));validate(d,text);
     if(trial) {
@@ -448,16 +432,22 @@ export function mount(node,widget,api,actions) {
     const g=documentGroup(id), state=presetState(text,doc,g,library.presets);
     const result=swapGroup(text,doc,id,preset?.fragments??[],preset?.id);
     const d=result.doc;
-    const activeSet=(source,t)=>new Set(source.groups.filter(x=>
-      source.anchors.some(a=>a.group===x.id&&(a.phrase==null||resolvesPhrase(t,a.phrase,source.encoder)))
-    ).map(x=>x.id));
-    const alive=activeSet(d,result.text);
-    const wasAlive=activeSet(doc,text);
+    const resolved=(t,a)=>a.mode==="selected"||resolvesPhrase(t,a.phrase??t.slice(a.from,a.to),d.encoder);
+    const valid=d.anchors.filter(a=>resolved(result.text,a));
+    const alive=new Set(valid.map(a=>a.group));
+    const wasAlive=new Set(doc.anchors.filter(a=>resolved(text,a)).map(a=>a.group));
     if((d.encoder.counterfactual??"none")!=="none") {
       const names=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
       const usable=set=>d.groups.some(x=>set.has(x.id)&&(!names.length||names.includes(x.name)));
       if(usable(wasAlive)&&!usable(alive))
         throw Error("Counterfactual editing needs the "+g.name+" text. Choose another counterfactual group or disable counterfactual editing first.");
+    }
+    // SLRD resolves every selector, including first/all backed by ranges.
+    // A second valid selector in the same group cannot rescue a missing one.
+    if(valid.length!==d.anchors.length) {
+      const missing=d.anchors.find(a=>!valid.includes(a));
+      throw Error("The "+documentGroup(missing.group).name+" target “"+
+        (missing.phrase??result.text.slice(missing.from,missing.to))+"” would no longer match the prompt.");
     }
     validate(d,result.text);
     if(state.current.length&&!state.active&&!confirm((preset?"Replace":"Remove")+" the "+g.name+
@@ -465,8 +455,6 @@ export function mount(node,widget,api,actions) {
     const count=(source,group)=>source.anchors.filter(a=>a.group===group).length;
     const shared=doc.groups.filter(x=>x.id!==id&&count(d,x.id)<count(doc,x.id)).map(x=>x.name);
     const notes=shared.length?["The replaced text was also assigned to "+shared.join(", ")+"."]:[];
-    const brokenDynamic=doc.groups.filter(x=>x.id!==id&&wasAlive.has(x.id)&&!alive.has(x.id)&&!shared.includes(x.name)).map(x=>x.name);
-    if(brokenDynamic.length)notes.push("Dynamic targets in "+brokenDynamic.join(", ")+" no longer match in the prompt.");
     const edited=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
     if((d.encoder.counterfactual??"none")!=="none"&&
         doc.groups.some(x=>edited.includes(x.name)&&wasAlive.has(x.id)&&!alive.has(x.id)))
@@ -742,7 +730,8 @@ export function mount(node,widget,api,actions) {
         if((d.encoder.counterfactual??"none")!=="none" && prior.length && !remaining.length)
           throw Error("Choose another counterfactual group or disable counterfactual editing before deleting this group.");
         d.groups=d.groups.filter(y=>y!==x);d.anchors=d.anchors.filter(a=>a.group!==x.id);
-        if(d.slots)d.slots=d.slots.filter(s=>s.group!==x.id);
+        if(d.slots)for(const s of d.slots=d.slots.filter(s=>s.group!==x.id))
+          if(s.dormant)s.dormant=s.dormant.filter(a=>a.group!==x.id);
         d.encoder.counterfactual_groups=remaining.join(",");
       }));
       const list=section(advanced,"Assignments · "+g.name);
@@ -1046,24 +1035,29 @@ export function mount(node,widget,api,actions) {
     if (node.size && node.setSize && (node.size[0]<590 || node.size[1]<650))
       node.setSize([Math.max(node.size[0],640),Math.max(node.size[1],740)]);
     try {
-      let droppedOrphanSlots=false;
-      if(doc&&doc.version===1&&Array.isArray(doc.groups)&&Array.isArray(doc.slots)) {
-        const known=new Set(doc.groups.map(g=>g?.id).filter(Boolean));
-        if(doc.slots.some(s=>s&&typeof s==="object"&&typeof s.group==="string"&&!known.has(s.group))) {
-          const kept=doc.slots.filter(s=>!s||typeof s!=="object"||typeof s.group!=="string"||known.has(s.group));
-          doc={...doc,slots:kept};
-          if(!doc.slots.length)delete doc.slots;
-          droppedOrphanSlots=true;
-        }
-      }
       validate(doc,str);
+      // Keep the acknowledged snapshot intact for queue ownership checks.
+      // Only the working copy needs usable placement hints.
+      let droppedSlots=false;
+      if(doc.slots!==undefined) {
+        const ids=new Set(doc.groups.map(g=>g.id));
+        const activeIds=new Set(doc.anchors.map(a=>a.id));
+        const kept=Array.isArray(doc.slots)?doc.slots.filter(s=>s&&ids.has(s.group)&&
+          Number.isInteger(s.from)&&s.from>=0&&["before","after","prev","next"].every(k=>typeof s[k]==="string")&&
+          [s.within,s.across].every(v=>v===undefined||Array.isArray(v)&&v.every(x=>typeof x==="string"))&&
+          (s.dormant===undefined||Array.isArray(s.dormant)&&s.dormant.every(a=>a&&typeof a.id==="string"&&
+            a.id&&s.within?.includes(a.id)&&!activeIds.has(a.id)&&ids.has(a.group)&&
+            ["selected","first","all"].includes(a.mode)))):[];
+        droppedSlots=kept.length!==doc.slots?.length||!Array.isArray(doc.slots);
+        doc={...doc,slots:kept};
+      }
       const coordinates=editorCoordinates(str,doc);
       // A profile load starts from the mounted editor, so its schema is
       // already available. Restore and publish the draft without an await gap.
       if(!schema)await schemas();
       if(ticket!==serial)return;
       ({text,doc,separator}=coordinates);
-      if(coordinates.staleSlots||droppedOrphanSlots)message.textContent="The prompt changed outside this editor. The remembered positions of emptied groups were dropped; their next preset is added at the end.";
+      if(coordinates.staleSlots||droppedSlots)message.textContent="The remembered positions that were invalid or outdated were dropped.";
       active=undefined;
       build();invalid=false;
       if(persist)actions.change(str,data);
