@@ -1,4 +1,4 @@
-import {EditorState, StateField, StateEffect, Transaction} from "@codemirror/state";
+import {ChangeSet, EditorState, StateField, StateEffect, Transaction} from "@codemirror/state";
 import {EditorView, Decoration, keymap} from "@codemirror/view";
 import {history, historyKeymap, defaultKeymap, invertedEffects, undo, redo, isolateHistory} from "@codemirror/commands";
 
@@ -40,6 +40,10 @@ export function unit(text, from, to = from) {
   return [spans.containing(from).index,last.index+last.segment.length];
 }
 
+const word = c => /[\p{L}\p{N}_]/u.test(c || "");
+const charBefore = (d, i) => i > 0 ? Array.from(d.sliceString(Math.max(0, i - 2), i)).at(-1) : "";
+const charAfter = (d, i) => i < d.length ? String.fromCodePoint(d.sliceString(i, Math.min(d.length, i + 2)).codePointAt(0)) : "";
+
 function remap(doc, tr) {
   const anchors = [];
   for (const a of doc.anchors) {
@@ -62,7 +66,29 @@ function remap(doc, tr) {
     const from = tr.changes.mapPos(a.from,1), to = tr.changes.mapPos(a.to,extend?1:-1);
     if (from < to) anchors.push({...a,from,to});
   }
-  return {...doc,anchors};
+  if (!doc.slots) return {...doc,anchors};
+  const slots = [];
+  for (const slot of doc.slots) {
+    let stale = false;
+    tr.changes.iterChangedRanges((l,r,s,t) => {
+      if ((l < slot.from && r > slot.from) ||
+          (l === 0 && r === tr.startState.doc.length && r > l) ||
+          (!slot.next && l < slot.from && r === slot.from && s === t)) stale = true;
+    });
+    if (stale) continue;
+    const from = tr.changes.mapPos(slot.from, -1);
+    const p = charBefore(tr.newDoc, from), n = charAfter(tr.newDoc, from);
+    if (slot.prev != null && slot.next != null &&
+        ((p !== slot.prev && n !== slot.next) ||
+         (!(word(slot.prev) && word(slot.next)) && word(p) && word(n) && (p !== slot.prev || n !== slot.next))))
+      continue;
+    slots.push({...slot, from});
+  }
+  if (!slots.length) {
+    const {slots: _, ...rest} = doc;
+    return {...rest, anchors};
+  }
+  return {...doc, anchors, slots};
 }
 
 function marks(state, doc) {
@@ -198,6 +224,10 @@ export function editor(parent,text,initial,change,assign) {
   return {
     selection:()=>view.state.selection.main,
     set:doc=>view.dispatch({effects:replace.of(doc),annotations:isolateHistory.of("full")}),
+    // Sequential text changes and their document form one undo step.
+    apply:(changes,doc)=>view.dispatch({
+      changes:changes.reduce((set,c)=>set.compose(ChangeSet.of(c,set.newLength)),ChangeSet.empty(view.state.doc.length)),
+      effects:replace.of(doc),annotations:isolateHistory.of("full")}),
     insert:(from,to,insert)=>view.dispatch({changes:{from,to,insert},annotations:Transaction.userEvent.of("input.replace")}),
     undo:()=>undo(view), redo:()=>redo(view), destroy:()=>view.destroy()
   };

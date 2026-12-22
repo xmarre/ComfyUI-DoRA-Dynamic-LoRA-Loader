@@ -686,12 +686,14 @@ def test_compact_semantic_box_receipt_matches_persisted_slot(store):
     cid, pid = selected["id"], selected["prompts"][0]["id"]
     initial = store.replace([selected, unrelated], 0)
     semantic = dict(version=1, id="doc", groups=[], anchors=[], encoder={}, options={})
+    semantic.update(slots=[{"group": "removed", "from": 99}], slots_text="stale")
     receipt = store.update_prompt_text_box(cid, pid, "positive", "default", "red",
                                            initial["revision"], semantic_document=semantic,
                                            compact_receipt=True)
     after = store.snapshot()
     box = next(b for b in after["characters"][0]["prompts"][0]["text_boxes"]
                if b["role"] == "positive" and b["slot"] == "default")
+    assert box["semantic_document"] == semantic
     assert receipt == dict(kind="semantic_box_receipt_v1", previous_revision=1, revision=2,
                            character_id=cid, prompt_id=pid, box=box,
                            positive="red", negative=after["characters"][0]["prompts"][0]["negative"])

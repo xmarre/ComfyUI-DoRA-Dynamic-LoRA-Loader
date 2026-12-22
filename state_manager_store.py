@@ -59,6 +59,31 @@ def _canonical(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def write_json_atomic(path: str, document: Any, prefix: str) -> None:
+    parent = os.path.dirname(path)
+    os.makedirs(parent, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+        try:
+            directory_fd = os.open(parent, os.O_RDONLY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except OSError:
+            pass
+    finally:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+
+
 def state_manager_library_path(folder_paths_module: Any, user_id: Any = "default") -> str:
     user = str(user_id or "default").strip() or "default"
     if user in {".", ".."} or "\x00" in user or "/" in user or "\\" in user:
@@ -295,29 +320,8 @@ class StateLibraryStore:
             return self._empty_document()
 
     def _write_unlocked(self, document: Dict[str, Any]) -> None:
-        parent = os.path.dirname(self.path)
-        os.makedirs(parent, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(prefix=".state-library-", suffix=".tmp", dir=parent)
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(document, handle, ensure_ascii=False, separators=(",", ":"))
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, self.path)
-            self._recovery_pending = False
-            try:
-                directory_fd = os.open(parent, os.O_RDONLY)
-                try:
-                    os.fsync(directory_fd)
-                finally:
-                    os.close(directory_fd)
-            except OSError:
-                pass
-        finally:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
+        write_json_atomic(self.path, document, ".state-library-")
+        self._recovery_pending = False
 
     @staticmethod
     def _public(document: Dict[str, Any]) -> Dict[str, Any]:

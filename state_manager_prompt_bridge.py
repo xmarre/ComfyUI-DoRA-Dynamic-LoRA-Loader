@@ -574,7 +574,16 @@ def _semantic_projections(text, doc, workflow, trial=None):
             a, b = anchor["from"], anchor["to"]
             target.update(start=positions[a], end=positions[b])
         targets[anchor["group"]].append(target)
-    selection = dict(version=1, kind="selection", template=text, options=doc["encoder"], groups=[])
+    encoder = doc["encoder"]
+    edited = [name.strip() for name in str(encoder.get("counterfactual_groups") or "").split(",") if name.strip()]
+    vacant = {group["name"] for group in doc["groups"] if not targets[group["id"]]}
+    if vacant.intersection(edited):
+        # An emptied group has nothing to edit in the counterfactual prompt. An
+        # empty list means every group, so keep the names if none would remain.
+        remaining = [name for name in edited if name not in vacant]
+        if remaining:
+            encoder = {**encoder, "counterfactual_groups": ",".join(remaining)}
+    selection = dict(version=1, kind="selection", template=text, options=encoder, groups=[])
     policy = dict(version=1, kind="policy", selection=selection, groups=[],
                   include_inline=doc.get("include_inline", True), options={**doc["options"], **workflow})
     for group in doc["groups"]:

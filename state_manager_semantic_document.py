@@ -37,6 +37,8 @@ def semantic_positions(text, doc):
                 or type(group.get("enabled")) is not bool
                 or not isinstance(group.get("overrides"), dict)):
             raise ValueError("Malformed semantic group")
+        if not isinstance(group.get("preset", ""), str):
+            raise ValueError("Malformed semantic group preset reference")
         if group["id"] in ids or group["name"] in names:
             raise ValueError("Duplicate semantic group identity or name")
         ids.add(group["id"])
@@ -75,4 +77,6 @@ def semantic_positions(text, doc):
                 raise ValueError("Invalid UTF-16 annotation boundary")
             if not text[positions[a]:positions[b]].strip():
                 raise ValueError("Empty semantic annotation")
+    # Placement hints belong to the editor. Preserve the raw JSON for
+    # snapshot comparison, even if an older writer left stale positions.
     return positions

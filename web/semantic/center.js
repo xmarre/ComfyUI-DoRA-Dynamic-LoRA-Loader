@@ -1,4 +1,5 @@
 import {editor,unit} from "./editor.js";
+import {captureGroup,groupPresetClient,presetState,resolvesPhrase,signature,swapGroup,textStamp,wildcardReferences} from "./group_presets.js";
 
 const uid = () => crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(4)).join("-");
 const colors = ["#76c9ff","#f6b95b","#92dd9e","#ed82ae","#b7a3ff","#61daca"];
@@ -33,6 +34,7 @@ function validate(doc,text) {
         !/^#[a-fA-F0-9]{6}$/.test(g.color) || typeof g.enabled!=="boolean" ||
         !g.overrides || typeof g.overrides!=="object" || Array.isArray(g.overrides))
       throw Error("Invalid semantic group. Use unique names and identities.");
+    if(g.preset!==undefined&&typeof g.preset!=="string")throw Error(g.name+": invalid preset reference.");
     names.add(g.name);ids.add(g.id);
     for(const [key,value] of Object.entries(g.overrides)) {
       if(key in overrideRanges) {
@@ -81,7 +83,34 @@ export function editorCoordinates(text,doc) {
     if(!map.has(a.from)||!map.has(a.to))throw Error("Annotation splits a line separator.");
     a.from=map.get(a.from);a.to=map.get(a.to);
   }
-  return {text:normalized,doc:internal,separator};
+  // Vacant positions are only valid for the text they were saved with. Guessing
+  // a new place could split a phrase, so stale positions are dropped together.
+  let staleSlots=false;
+  // Normalize only the working copy. The acknowledged document must stay
+  // byte-for-byte comparable with the queued State Manager snapshot.
+  if(internal.slots!==undefined) {
+    const groups=new Set(internal.groups.map(g=>g.id));
+    const active=new Set(internal.anchors.map(a=>a.id));
+    const slots=internal.slots;
+    internal.slots=Array.isArray(slots)?slots.filter(s=>s&&groups.has(s.group)&&!("to" in s)&&
+      Number.isInteger(s.from)&&s.from>=0&&!/[\uD800-\uDBFF]/.test(text[s.from-1]||"")&&
+      ["before","after","prev","next"].every(k=>typeof s[k]==="string")&&
+      [s.before,s.after].every(v=>/^[ \t]*,?[ \t]*$/.test(v))&&
+      [s.within,s.across].every(v=>v===undefined||Array.isArray(v)&&v.every(x=>typeof x==="string"))):[];
+    staleSlots=!Array.isArray(slots)||internal.slots.length!==slots.length;
+    for(const slot of internal.slots)if(slot.dormant!==undefined) {
+      const dormant=slot.dormant;
+      slot.dormant=Array.isArray(dormant)?dormant.filter(a=>a&&typeof a.id==="string"&&a.id&&
+        slot.within?.includes(a.id)&&!active.has(a.id)&&groups.has(a.group)&&
+        ["selected","first","all"].includes(a.mode)):[];
+      if(!Array.isArray(dormant)||slot.dormant.length!==dormant.length)staleSlots=true;
+    }
+    if(internal.slots_text===textStamp(text)&&internal.slots.every(s=>map.has(s.from)))
+      for(const s of internal.slots)s.from=map.get(s.from);
+    else {staleSlots||=internal.slots.length>0;delete internal.slots;}
+  }
+  delete internal.slots_text;
+  return {text:normalized,doc:internal,separator,staleSlots};
 }
 export function persistedCoordinates(text,doc,separator) {
   const result=clone(doc);
@@ -89,8 +118,12 @@ export function persistedCoordinates(text,doc,separator) {
     const offsets=new Uint32Array(text.length+1);
     for(let i=0;i<text.length;i++)offsets[i+1]=offsets[i]+(text[i]==="\n"?separator.length:1);
     for(const a of result.anchors)if(!("phrase" in a)){a.from=offsets[a.from];a.to=offsets[a.to];}
+    for(const s of result.slots||[])s.from=offsets[s.from];
   }
-  return {text:text.replaceAll("\n",separator),doc:result};
+  const persisted=text.replaceAll("\n",separator);
+  if(result.slots?.length)result.slots_text=textStamp(persisted);
+  else delete result.slots;
+  return {text:persisted,doc:result};
 }
 const selectionPart=d=>({id:d.id,version:d.version,anchors:d.anchors,encoder:d.encoder,
   groups:d.groups.map(({id,name,color})=>({id,name,color}))});
@@ -204,7 +237,7 @@ export function mount(node,widget,api,actions) {
 .dsm-semantic .group-area{display:flex;flex-direction:column;flex:0 1 auto;min-height:84px;max-height:50%;gap:3px}
 .dsm-semantic .group-area>.row{flex-shrink:0;margin:0}
 .dsm-semantic .group-table{flex:1 1 auto;min-height:0;max-height:264px;overflow:auto;border:1px solid #8884;border-radius:6px}
-.dsm-semantic .group-row{display:grid;grid-template-columns:20px 22px minmax(68px,1fr) minmax(60px,.46fr) minmax(100px,.8fr);gap:5px;align-items:center;padding:1px 5px;border-bottom:1px solid #8882;font-size:12px}
+.dsm-semantic .group-row{display:grid;grid-template-columns:20px 22px minmax(68px,1fr) minmax(92px,1fr) 78px minmax(94px,.7fr);gap:5px;align-items:center;padding:1px 5px;border-bottom:1px solid #8882;font-size:12px}
 .dsm-semantic .group-row:last-child{border-bottom:0}
 .dsm-semantic .group-row.active{background:#69baff13;box-shadow:inset 3px 0 var(--group-color,#69baff)}
 .dsm-semantic .group-row input,.dsm-semantic .group-row select,.dsm-semantic .group-select{width:100%;max-width:none;height:23px;padding:2px 5px}
@@ -212,6 +245,13 @@ export function mount(node,widget,api,actions) {
 .dsm-semantic .group-row input[type=color]{width:21px;height:21px;padding:1px;cursor:pointer}
 .dsm-semantic .group-head{font-size:11px;color:var(--descrip-text,#aeb3ba);font-weight:600;position:sticky;top:0;background:var(--comfy-menu-bg,#25262a);z-index:1;padding-top:3px;padding-bottom:3px}
 .dsm-semantic .group-select{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;background:transparent}
+.dsm-semantic .preset-select{text-overflow:ellipsis}
+.dsm-semantic .preset-select.custom{color:var(--descrip-text,#aeb3ba)}
+.dsm-semantic .preset-select.edited{color:#e6be78}
+.dsm-semantic .preset-item{border-bottom:1px solid #8882;padding:5px 0}
+.dsm-semantic .preset-item .row input{flex:1}
+.dsm-semantic .preset-text{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:64px;overflow:auto;color:var(--descrip-text,#aeb3ba);user-select:text}
+.dsm-semantic textarea{display:block;width:100%;min-height:64px;resize:vertical;background:var(--comfy-input-bg,#36383b);color:inherit;border:1px solid #8885;border-radius:5px;padding:5px 7px;font:inherit}
 .dsm-semantic .assignment-bar,.dsm-semantic .wildcard-bar{flex-shrink:0;margin:0;padding:0}
 .dsm-semantic .assignment-hint{font-size:12px;color:var(--descrip-text,#aeb3ba);min-height:16px;flex-shrink:0}
 .dsm-semantic .prompt{flex:1 1 220px;min-height:180px;overflow:auto;border:1px solid #8885;border-radius:6px;background:var(--comfy-input-bg,#18191b)}
@@ -287,13 +327,17 @@ export function mount(node,widget,api,actions) {
   let doc,text,cm,active,assigning=false,mode="selected",schema,invalid=false,serial=0;
   let separator="\n",rawText="",rawDoc=null,trial=null,trialKind=null,previousTrial=null;
   let trialLabel,trialControls,assignmentHint,groupHeading,showPage,editModeButton;
+  const library=groupPresetClient(api);
+  let presetPanel, presetView, presetRows=new Map(), groupButtons=new Map(), presetDraft={name:"",text:""};
+  let drawAdvanced=()=>{};
   let table,advanced,global,report,preview,inspector,modeButton,assignSelectionButton,resolved;
-  let revision=0, latestJob=null, profileKey="", refreshProfileAvailability=null;
+  let revision=0, latestJob=null, profileKey="", refreshProfileAvailability=null, switchingPreset=false;
   const jobs=new Map();
   const originalType=widget.type;
   const workflow=()=>node.properties.semantic_workflow??={};
   const displayed=()=>trial||doc;
   const get=()=>displayed().groups.find(g=>g.id===active);
+  const groupShape=groups=>groups.map(({preset:_,...rest})=>rest);
   const change=fn=>{
     const d=clone(displayed());fn(d,d.groups.find(g=>g.id===active));validate(d,text);
     if(trial) {
@@ -334,18 +378,290 @@ export function mount(node,widget,api,actions) {
     actions.change(rawText,rawDoc);
     refreshProfileAvailability?.();
     stale();
-    if (wasTextOnly || hadTrial || previous.groups!==d.groups || previous.options!==d.options) redraw();
-    else if(previous.anchors.length!==d.anchors.length ||
-      (advanced.parentElement.open && !equal(previous.anchors.map(a=>[a.id,a.phrase??"",a.mode]),
-                                            d.anchors.map(a=>[a.id,a.phrase??"",a.mode]))))drawGroups();
-    else if(advanced.parentElement.open) {
-      for(const label of advanced.querySelectorAll("[data-anchor-id]")) {
-        const a=d.anchors.find(x=>x.id===label.dataset.anchorId);
-        if(a)label.textContent=a.phrase??text.slice(a.from,a.to);
+    if(!wasTextOnly&&!hadTrial&&!switchingPreset&&previous.groups.length===d.groups.length&&
+        (previous.slots?.length??0)>(d.slots?.length??0)) {
+      const lost=previous.slots.filter(s=>!(d.slots||[]).some(n=>n.group===s.group))
+        .map(s=>d.groups.find(g=>g.id===s.group)?.name).filter(Boolean);
+      if(lost.length)message.textContent="The prompt changed around the remembered position of "+
+        [...new Set(lost)].join(", ")+". It was dropped; the next preset is added at the end.";
+    }
+    const structuralGroups=!wasTextOnly&&(!equal(groupShape(previous.groups),groupShape(d.groups)));
+    if (wasTextOnly || hadTrial || structuralGroups || previous.options!==d.options) redraw();
+    else {
+      for(const [id,btn] of groupButtons) {
+        const g=documentGroup(id);
+        if(!g)continue;
+        const count=d.anchors.filter(a=>a.group===g.id).length;
+        btn.textContent=g.name+" · "+count;
+        btn.title=(g.id===active?"Deselect "+g.name+" and return to Edit mode":"Assign to "+g.name+" · "+count+" targets");
+      }
+      if(advanced.parentElement.open) {
+        if(previous.anchors.length!==d.anchors.length||
+            !equal(previous.anchors.map(a=>[a.id,a.phrase??"",a.mode]),
+                   d.anchors.map(a=>[a.id,a.phrase??"",a.mode]))) drawAdvanced();
+        else for(const label of advanced.querySelectorAll("[data-anchor-id]")) {
+          const a=d.anchors.find(x=>x.id===label.dataset.anchorId);
+          if(a)label.textContent=a.phrase??text.slice(a.from,a.to);
+        }
       }
     }
     if (preview.parentElement.open) preview.textContent=syntax(displayed(),text);
+    syncPresets();
+    if(cm&&!structuralGroups)drawPresetPanel();
   }
+  const documentGroup=id=>doc.groups.find(g=>g.id===id);
+  function syncPresets() {
+    for(const [id,row] of presetRows) {
+      const g=documentGroup(id);
+      if(g)drawPresetSelect(row,g);
+    }
+  }
+  function drawPresetSelect(el,g) {
+    const state=presetState(text,doc,g,library.presets), {own,current,active,edited}=state;
+    const linked=active??edited;
+    const items=[];
+    if(edited)items.push(["current",edited.name+" · edited"]);
+    else if(current.length&&!active)items.push(["current","Custom text"]);
+    items.push(["none","None"]);
+    for(const p of linked&&!own.includes(linked)?[linked,...own]:own) {
+      const tag=p.group!==g.name?" ("+p.group+")":(p.name==="None"||p.name==="Custom text")?" (preset)":"";
+      items.push(["preset:"+p.id,p.name+tag]);
+    }
+    const actions=[];
+    if(current.length)actions.push(["save","Save as new preset…"]);
+    if(edited)actions.push(["update","Update “"+edited.name+"”"]);
+    actions.push(["manage","Manage presets…"]);
+    const value=active?"preset:"+active.id:current.length?"current":"none";
+    const key=JSON.stringify([items,actions,value,library.error]);
+    if(el.dataset.key===key){el.value=value;return state;}
+    el.dataset.key=key;el.replaceChildren();
+    for(const [v,label] of items)element("option",el,label,{value:v});
+    const more=element("optgroup",el,null,{label:"Actions"});
+    for(const [v,label] of actions)element("option",more,label,{value:v,disabled:!!library.error&&v!=="manage"});
+    el.value=value;
+    el.classList.toggle("edited",!!edited);
+    el.classList.toggle("custom",!active&&!edited);
+    el.title=(library.error||(edited?"The text differs from preset “"+edited.name+"”.":
+      active?"Preset “"+active.name+"”":current.length?"This text is not saved as a preset.":"This group has no text in the prompt."))+" Gain and stage are not part of a text preset.";
+    return state;
+  }
+  function loadPreset(id,preset) {
+    const g=documentGroup(id), state=presetState(text,doc,g,library.presets);
+    const result=swapGroup(text,doc,id,preset?.fragments??[],preset?.id);
+    const d=result.doc;
+    // Use the persisted line separator for matching and LF for editor offsets.
+    const raw=value=>separator==="\n"?value:value.replaceAll("\n",separator);
+    const resolved=(t,a)=>{
+      if(a.mode==="selected")return true;
+      return resolvesPhrase(raw(t),a.phrase??raw(t.slice(a.from,a.to)),d.encoder);
+    };
+    // A selector may refer to expansion text that is absent from both
+    // templates. Defer only unchanged dynamic selectors with the same
+    // wildcard inputs. Never excuse the loss of a visible literal match.
+    const references=wildcardReferences(text);
+    const unchanged=references.length>0&&equal(references,wildcardReferences(result.text));
+    const deferred=new Set();
+    const valid=d.anchors.filter(a=>{
+      if(resolved(result.text,a))return true;
+      if(!unchanged||a.phrase==null||resolved(text,a))return false;
+      deferred.add(a.group);
+      return true;
+    });
+    const alive=new Set(valid.map(a=>a.group));
+    const wasAlive=new Set(doc.anchors.filter(a=>deferred.has(a.group)||resolved(text,a)).map(a=>a.group));
+    if((d.encoder.counterfactual??"none")!=="none") {
+      const names=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
+      const usable=set=>d.groups.some(x=>set.has(x.id)&&(!names.length||names.includes(x.name)));
+      if(usable(wasAlive)&&!usable(alive))
+        throw Error("Counterfactual editing needs the "+g.name+" text. Choose another counterfactual group or disable counterfactual editing first.");
+    }
+    // SLRD resolves every selector, including first/all backed by ranges.
+    // A second valid selector in the same group cannot rescue a missing one.
+    if(valid.length!==d.anchors.length) {
+      const missing=d.anchors.find(a=>!valid.includes(a));
+      throw Error("The "+documentGroup(missing.group).name+" target “"+
+        (missing.phrase??result.text.slice(missing.from,missing.to))+"” would no longer match the prompt.");
+    }
+    validate(d,result.text);
+    if(state.current.length&&!state.active&&!confirm((preset?"Replace":"Remove")+" the "+g.name+
+        " text? It is not saved as a preset. Undo restores it."))return false;
+    const count=(source,group)=>source.anchors.filter(a=>a.group===group).length;
+    const shared=doc.groups.filter(x=>x.id!==id&&count(d,x.id)<count(doc,x.id)).map(x=>x.name);
+    const notes=shared.length?["The replaced text was also assigned to "+shared.join(", ")+"."]:[];
+    if(deferred.size)notes.push("Check dynamic targets after wildcard expansion in "+
+      [...deferred].map(group=>documentGroup(group).name).join(", ")+".");
+    const edited=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
+    if((d.encoder.counterfactual??"none")!=="none"&&
+        doc.groups.some(x=>edited.includes(x.name)&&wasAlive.has(x.id)&&!alive.has(x.id)))
+      notes.push("Counterfactual editing now has text only in "+
+        doc.groups.filter(x=>edited.includes(x.name)&&alive.has(x.id)).map(x=>x.name).join(", ")+".");
+    pendingLinks.delete(id);
+    switchingPreset=true;
+    try { cm.apply(result.changes,d); }
+    finally { switchingPreset=false; }
+    if(notes.length)message.textContent=[message.textContent,...notes].filter(Boolean).join(" ");
+    return true;
+  }
+  const linkPreset=(id,preset)=>{
+    if(trial||documentGroup(id)?.preset===preset)return;
+    cm.set({...doc,groups:doc.groups.map(g=>g.id===id?{...g,preset}:g)});
+  };
+  const pendingLinks=new Map();
+  async function savePreset(id) {
+    const g=documentGroup(id), fragments=captureGroup(text,doc,id), ticket=serial;
+    if(!fragments.length)throw Error("Assign prompt text to "+g.name+" first.");
+    const expectedSig=signature(fragments,doc,g.name);
+    const name=window.prompt("Name the new "+g.name+" preset","");
+    if(name===null)return;
+    // Equal text does not imply the same choice. A later Save as or an
+    // explicit switch to a duplicate preset owns the link.
+    const request={};
+    pendingLinks.set(id,request);
+    try {
+      const created=await library.create(g.name,name.trim(),fragments);
+      if(ticket!==serial||!cm||pendingLinks.get(id)!==request)return;
+      const live=documentGroup(id);
+      if(live&&live.name===g.name&&live.preset===g.preset&&
+          signature(captureGroup(text,doc,id),doc,live.name)===expectedSig)linkPreset(id,created);
+    } finally {
+      if(pendingLinks.get(id)===request)pendingLinks.delete(id);
+    }
+  }
+  async function updatePreset(id) {
+    const g=documentGroup(id), {edited,current}=presetState(text,doc,g,library.presets);
+    if(!edited||!current.length)return;
+    if(!confirm("Replace preset “"+edited.name+"” with the current "+g.name+" text? Prompts that already contain the old text keep it."))return;
+    await library.update(edited,{fragments:current});
+  }
+  function managePresets(id) {
+    active=id;setAssignment(false);drawGroups();
+    showPage("Settings");presetPanel.parentElement.open=true;
+    presetPanel.parentElement.scrollIntoView({block:"nearest"});
+    library.refresh();
+  }
+  async function choosePreset(el,id) {
+    const value=el.value;
+    try {
+      if(value==="none")loadPreset(id,null);
+      else if(value.startsWith("preset:")) {
+        const preset=library.presets.find(p=>"preset:"+p.id===value);
+        if(!preset)throw Error("This group preset no longer exists.");
+        loadPreset(id,preset);
+      } else if(value==="save")await savePreset(id);
+      else if(value==="update")await updatePreset(id);
+      else if(value==="manage")managePresets(id);
+    } finally {if(cm&&el.isConnected)syncPresets();}
+  }
+  function buildPresetPanel(host) {
+    presetPanel=host;
+    const status=element("div",host);
+    const list=element("div",host);
+    const create=element("div",host,null,{className:"preset-item"}),r=row(create);
+    const name=element("input",r,null,{type:"text",placeholder:"New preset name",ariaLabel:"New preset name",value:presetDraft.name});
+    const body=element("textarea",create,null,{placeholder:"Preset text",ariaLabel:"New preset text",value:presetDraft.text});
+    name.oninput=()=>presetDraft.name=name.value;
+    body.oninput=()=>presetDraft.text=body.value;
+    button(r,"Create preset",async()=>{
+      const g=get(), value=body.value.replace(/\r\n?/g,"\n").trim(), submitted={...presetDraft};
+      if(!value)throw Error("Enter the preset text.");
+      await library.create(g.name,name.value.trim(),[{text:value,marks:[{from:0,to:value.length,mode:"selected"}]}]);
+      if(!equal(presetDraft,submitted))return;
+      presetDraft={name:"",text:""};
+      name.value=body.value="";
+    });
+    const copy=row(host);
+    const others=element("select",copy,null,{ariaLabel:"Presets of other groups",style:"flex:1"});
+    const copyButton=button(copy,"Copy",async()=>{
+      const p=library.presets.find(x=>x.id===others.value);
+      if(!p)throw Error("Select a preset to copy.");
+      await library.create(get().name,p.name,p.fragments);
+    });
+    presetView={status,list,create,copy,others,copyButton,items:new Map(),group:null};
+  }
+  function presetItem(id) {
+    const item=document.createElement("div");
+    item.className="preset-item";
+    const r=row(item), current=()=>library.presets.find(p=>p.id===id);
+    const name=element("input",r,null,{type:"text",ariaLabel:"Preset name"});
+    let shown="", rev=0, dirtyRev;
+    name.oninput=()=>{
+      if(name.value===shown)dirtyRev=undefined;
+      else if(dirtyRev===undefined)dirtyRev=rev;
+    };
+    name.onchange=safe(async()=>{
+      const p=current();
+      if(!p)throw Error("This group preset no longer exists.");
+      const target=dirtyRev!==undefined?{...p,revision:dirtyRev}:p;
+      dirtyRev=undefined;
+      try{await library.update(target,{name:name.value.trim()});}
+      catch(e){
+        const latest=current();
+        shown=latest?.name??"";rev=latest?.revision??0;
+        name.value=shown;throw e;
+      }
+    });
+    button(r,"Load",()=>{
+      const p=current();
+      if(!p)throw Error("This group preset no longer exists.");
+      if(loadPreset(active,p))showPage("Prompt");
+    });
+    button(r,"Delete",async()=>{
+      const p=current();
+      if(!p)throw Error("This group preset no longer exists.");
+      if(confirm("Delete preset “"+p.name+"”? Text in existing prompts is unchanged."))await library.remove(p);
+    });
+    const body=element("div",item,null,{className:"preset-text"});
+    return {item,update(p) {
+      // Keep a name that is being edited when the library changes elsewhere.
+      if(name.value===shown){name.value=p.name;shown=p.name;rev=p.revision;dirtyRev=undefined;}
+      else if(p.name===shown){dirtyRev=p.revision;rev=p.revision;}
+      body.textContent=p.fragments.map(f=>f.text).join("\n");
+    }};
+  }
+  // Existing rows stay mounted, so a library change never interrupts typing.
+  function drawPresetPanel() {
+    const {status,list,create,copy,others,copyButton,items}=presetView;
+    const g=doc.groups.find(x=>x.id===active);
+    presetPanel.parentElement.firstChild.textContent="Text presets"+(g?" · "+g.name:"");
+    status.replaceChildren();
+    if(library.error) {
+      element("div",status,library.error,{className:"message"});
+      button(status,"Retry",()=>library.refresh());
+    }
+    list.hidden=create.hidden=!g;
+    copy.hidden=true;
+    if(!g) {
+      element("small",status,"Select a group in the Prompt view to manage its presets.");
+      return;
+    }
+    if(presetView.group!==g.id) {items.clear();list.replaceChildren();presetView.group=g.id;}
+    const {own}=presetState(text,doc,g,library.presets);
+    if(!own.length&&!library.error)element("small",status,"No presets for "+g.name+". Save the current group text or write a new preset.");
+    for(const [id,row] of items)if(!own.some(p=>p.id===id)){row.item.remove();items.delete(id);}
+    const rows=own.map(p=>{
+      if(!items.has(p.id))items.set(p.id,presetItem(p.id));
+      const row=items.get(p.id);
+      row.update(p);
+      return row.item;
+    });
+    // Order the other rows around the focused one. Moving it would drop its focus.
+    const focused=rows.find(x=>x.contains(document.activeElement));
+    let reached=!focused;
+    for(const item of rows) {
+      if(item===focused)reached=true;
+      else if(reached)list.append(item);
+      else list.insertBefore(item,focused);
+    }
+    const rest=library.presets.filter(p=>p.group!==g.name)
+      .sort((a,b)=>a.group.localeCompare(b.group)||a.name.localeCompare(b.name));
+    const chosen=others.value;
+    others.replaceChildren();
+    for(const p of rest)element("option",others,p.group+" / "+p.name,{value:p.id});
+    if(rest.some(p=>p.id===chosen))others.value=chosen;
+    copyButton.textContent="Copy to "+g.name;
+    copy.hidden=!rest.length;
+  }
+  const unsubscribe=library.subscribe(()=>{if(cm&&doc){syncPresets();drawPresetPanel();}});
   function assign(point,alt) {
     if ((!assigning && !alt)||!get()) return;
     let {from,to}=cm.selection();
@@ -362,7 +678,7 @@ export function mount(node,widget,api,actions) {
   }
   function drawGroups() {
     const doc=displayed(), options=effective(schema[1],doc.options);
-    table.replaceChildren();advanced.replaceChildren();
+    table.replaceChildren();presetRows=new Map();groupButtons=new Map();
     if (!get()) {active=undefined;setAssignment(false);}
     if(modeButton)modeButton.disabled=!get();
     if(assignSelectionButton)assignSelectionButton.disabled=!get();
@@ -373,7 +689,7 @@ export function mount(node,widget,api,actions) {
     }
     const signed=options.mode==="independent_residual" && options.residual_parameterization==="signed_coefficient";
     const heading=element("div",table,null,{className:"group-row group-head"});
-    for(const text of ["On","","Group",signed?"Coeff.":"Gain / str.","Stage"])element("span",heading,text);
+    for(const text of ["On","","Group","Text preset",signed?"Coeff.":"Gain / str.","Stage"])element("span",heading,text);
     if(!doc.groups.length){
       const empty=element("div",table,null,{style:"padding:10px;font-size:12px"});
       element("div",empty,rawDoc?"Create a group or import the targets from your existing semantic nodes.":
@@ -393,6 +709,10 @@ export function mount(node,widget,api,actions) {
       const groupButton=button(r,g.name+" · "+count,()=>toggleGroup(g.id),g.id===active?"Deselect "+g.name+" and return to Edit mode":"Assign to "+g.name+" · "+count+" targets");
       groupButton.classList.add("group-select");groupButton.style.color=g.color;
       groupButton.setAttribute("aria-pressed",String(g.id===active));
+      groupButtons.set(g.id,groupButton);
+      const preset=element("select",r,null,{className:"preset-select",ariaLabel:"Preset for "+g.name});
+      preset.onchange=safe(()=>choosePreset(preset,g.id));
+      drawPresetSelect(preset,documentGroup(g.id));presetRows.set(g.id,preset);
       const kind=signed?"coefficient":o.strength!=null?"strength":"gain";
       const def=signed?options.residual_coefficient:kind==="strength"?options.strength:
         options.strength?2**options.strength:options.gain;
@@ -409,56 +729,67 @@ export function mount(node,widget,api,actions) {
       stage.title=o.stage==null?"Inherited: "+stageName(options.stage_scope):"Group stage: "+stageName(o.stage);
       r.onclick=e=>{if(e.target===r)toggleGroup(g.id);};
     }
-    const g=get();
-    if (!g) {
-      element("small",advanced,"Select a group in the Prompt view to edit its details.");
-      return;
-    }
-    const o=g.overrides, controls=row(advanced);
-    input(element("label",controls,"Name"),"text",g.name,v=>change((d,x)=>{
-      d.encoder.counterfactual_groups=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()===x.name?v:n).join(",");
-      x.name=v;
-    }),{title:"Group name"});
-    if (!signed) {
-      const gain=o.gain??(o.strength!=null?2**o.strength:options.strength?2**options.strength:options.gain);
-      const label=element("label",controls,"Gain ×"+gain);
-      const slide=input(label,"range",Math.log2(gain),v=>change((_,x)=>{
-        delete x.overrides.strength;x.overrides.gain=2**Number(v);
-      }),{min:-8,max:8,step:.01});
-      slide.oninput=()=>label.firstChild.textContent="Gain ×"+(2**slide.valueAsNumber).toPrecision(5);
-      input(element("label",controls,"Strength"),"number",o.strength,v=>change((_,x)=>{
-        delete x.overrides.gain;
-        if(v==="")delete x.overrides.strength;else x.overrides.strength=v;
-      }),{min:-8,max:8,step:"any",placeholder:String(Math.log2(gain))});
-    }
-    for (const k of ["sigma_start","sigma_end","schedule","blocks"]) {
-      const label=element("label",controls,k);
-      const set=v=>change((_,x)=>{if(v==="")delete x.overrides[k];else x.overrides[k]=v;});
-      if(k==="schedule") select(label,["",...schema[1].schedule[0]],o[k]??"",set).title="Inherit "+options[k];
-      else input(label,k==="blocks"?"text":"number",o[k],set,{step:"any",placeholder:String(options[k])});
-    }
-    button(controls,"Reset",()=>change((_,x)=>x.overrides={}));
-    button(controls,"Duplicate",()=>change((d,x)=>{
-      const copy={...x,id:uid(),name:x.name+"_copy"};
-      d.groups.push(copy);
-      d.anchors.push(...d.anchors.filter(a=>a.group===x.id).map(a=>({...a,id:uid(),group:copy.id})));
-      active=copy.id;
-    }));
-    button(controls,"Delete",()=>change((d,x)=>{
-      const prior=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
-      const remaining=prior.filter(n=>n!==x.name);
-      if((d.encoder.counterfactual??"none")!=="none" && prior.length && !remaining.length)
-        throw Error("Choose another counterfactual group or disable counterfactual editing before deleting this group.");
-      d.groups=d.groups.filter(y=>y!==x);d.anchors=d.anchors.filter(a=>a.group!==x.id);
-      d.encoder.counterfactual_groups=remaining.join(",");
-    }));
-    const list=section(advanced,"Assignments · "+g.name);
-    for (const a of doc.anchors.filter(a=>a.group===active)) {
-      const r=row(list);
-      element("span",r,a.phrase??text.slice(a.from,a.to)).dataset.anchorId=a.id;
-      select(r,a.phrase?["all","first"]:["selected","all","first"],a.mode,v=>change(d=>d.anchors.find(x=>x.id===a.id).mode=v));
-      button(r,"Remove",()=>change(d=>d.anchors=d.anchors.filter(x=>x.id!==a.id)));
-    }
+    if(cm)drawPresetPanel();
+    drawAdvanced=()=>{
+      advanced.replaceChildren();
+      const doc=displayed(), options=effective(schema[1],doc.options);
+      const signed=options.mode==="independent_residual" && options.residual_parameterization==="signed_coefficient";
+      const g=get();
+      if (!g) {
+        element("small",advanced,"Select a group in the Prompt view to edit its details.");
+        return;
+      }
+      const o=g.overrides, controls=row(advanced);
+      input(element("label",controls,"Name"),"text",g.name,v=>change((d,x)=>{
+        d.encoder.counterfactual_groups=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()===x.name?v:n).join(",");
+        x.name=v;
+      }),{title:"Group name"});
+      if (!signed) {
+        const gain=o.gain??(o.strength!=null?2**o.strength:options.strength?2**options.strength:options.gain);
+        const label=element("label",controls,"Gain ×"+gain);
+        const slide=input(label,"range",Math.log2(gain),v=>change((_,x)=>{
+          delete x.overrides.strength;x.overrides.gain=2**Number(v);
+        }),{min:-8,max:8,step:.01});
+        slide.oninput=()=>label.firstChild.textContent="Gain ×"+(2**slide.valueAsNumber).toPrecision(5);
+        input(element("label",controls,"Strength"),"number",o.strength,v=>change((_,x)=>{
+          delete x.overrides.gain;
+          if(v==="")delete x.overrides.strength;else x.overrides.strength=v;
+        }),{min:-8,max:8,step:"any",placeholder:String(Math.log2(gain))});
+      }
+      for (const k of ["sigma_start","sigma_end","schedule","blocks"]) {
+        const label=element("label",controls,k);
+        const set=v=>change((_,x)=>{if(v==="")delete x.overrides[k];else x.overrides[k]=v;});
+        if(k==="schedule") select(label,["",...schema[1].schedule[0]],o[k]??"",set).title="Inherit "+options[k];
+        else input(label,k==="blocks"?"text":"number",o[k],set,{step:"any",placeholder:String(options[k])});
+      }
+      button(controls,"Reset",()=>change((_,x)=>x.overrides={}));
+      button(controls,"Duplicate",()=>change((d,x)=>{
+        const copy={...x,id:uid(),name:x.name+"_copy"};
+        d.groups.push(copy);
+        d.anchors.push(...d.anchors.filter(a=>a.group===x.id).map(a=>({...a,id:uid(),group:copy.id})));
+        active=copy.id;
+      }));
+      button(controls,"Delete",()=>change((d,x)=>{
+        const prior=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
+        const remaining=prior.filter(n=>n!==x.name);
+        if((d.encoder.counterfactual??"none")!=="none" && prior.length && !remaining.length)
+          throw Error("Choose another counterfactual group or disable counterfactual editing before deleting this group.");
+        d.groups=d.groups.filter(y=>y!==x);d.anchors=d.anchors.filter(a=>a.group!==x.id);
+        if(d.slots) {
+          d.slots=d.slots.filter(s=>s.group!==x.id);
+          for(const s of d.slots)if(s.dormant)s.dormant=s.dormant.filter(a=>a.group!==x.id);
+        }
+        d.encoder.counterfactual_groups=remaining.join(",");
+      }));
+      const list=section(advanced,"Assignments · "+g.name);
+      for (const a of doc.anchors.filter(a=>a.group===active)) {
+        const r=row(list);
+        element("span",r,a.phrase??text.slice(a.from,a.to)).dataset.anchorId=a.id;
+        select(r,a.phrase?["all","first"]:["selected","all","first"],a.mode,v=>change(d=>d.anchors.find(x=>x.id===a.id).mode=v));
+        button(r,"Remove",()=>change(d=>d.anchors=d.anchors.filter(x=>x.id!==a.id)));
+      }
+    };
+    drawAdvanced();
   }
   function drawGlobal() {
     const previous=new Map([...global.querySelectorAll("details")].map(x=>[x.querySelector("summary")?.textContent,x.open]));
@@ -568,6 +899,7 @@ export function mount(node,widget,api,actions) {
     table=element("div",groups,null,{className:"group-table"});
     advanced=section(settingsPage,"Active group · overrides and assignments");
     advanced.parentElement.ontoggle=()=>{if(advanced.parentElement.open && doc)drawGroups();};
+    buildPresetPanel(section(settingsPage,"Text presets"));
     const tools=row(editorPage);tools.classList.add("assignment-bar");
     editModeButton=button(tools,"Edit",()=>{setAssignment(false);drawGroups();},"Edit prompt text normally");
     modeButton=button(tools,"Assign",()=>{setAssignment(true);drawGroups();},"Click anywhere in a comma-separated phrase to toggle it, or drag to select a narrower range");
@@ -757,6 +1089,7 @@ export function mount(node,widget,api,actions) {
       if(!schema)await schemas();
       if(ticket!==serial)return;
       ({text,doc,separator}=coordinates);
+      if(coordinates.staleSlots)message.textContent="The remembered positions that were invalid or outdated were dropped.";
       active=undefined;
       build();invalid=false;
       if(persist)actions.change(str,data);
@@ -776,6 +1109,10 @@ export function mount(node,widget,api,actions) {
           a.from=map(a.from);a.to=map(a.to);
         }
         const normalized=rawText.replace(/\r\n?/g,"\n");
+        if(copy.slots&&copy.slots_text===textStamp(rawText)) {
+          for(const s of copy.slots)s.from=map(s.from);
+          copy.slots_text=textStamp(normalized);
+        }
         await load(normalized,copy,"Unsaved changes",true);
       });
     }
@@ -882,7 +1219,7 @@ export function mount(node,widget,api,actions) {
   }
   return {load,status:show,receipt,invalid:()=>invalid||!!(doc&&rawText!==widget.value),
     ensureLinked(){if(!editorActive&&semanticLinked())return load(widget.value,null,status.textContent);},
-    destroy(){serial++;revision++;jobs.clear();latestJob=null;cm?.destroy();cm=null;node.__semanticTrial=null;root.remove();
+    destroy(){unsubscribe();serial++;revision++;jobs.clear();latestJob=null;cm?.destroy();cm=null;node.__semanticTrial=null;root.remove();
       widget.type=originalType;widget.hidden=false;
       if(node.widgets?.includes(dom)) {
         if(typeof node.removeWidget==="function")node.removeWidget(dom);
