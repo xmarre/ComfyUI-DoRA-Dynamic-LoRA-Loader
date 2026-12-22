@@ -215,7 +215,7 @@ export function mount(node,widget,api,actions) {
 .dsm-semantic .group-area{display:flex;flex-direction:column;flex:0 1 auto;min-height:84px;max-height:50%;gap:3px}
 .dsm-semantic .group-area>.row{flex-shrink:0;margin:0}
 .dsm-semantic .group-table{flex:1 1 auto;min-height:0;max-height:264px;overflow:auto;border:1px solid #8884;border-radius:6px}
-.dsm-semantic .group-row{display:grid;grid-template-columns:20px 22px minmax(68px,1fr) minmax(92px,1fr) minmax(56px,.4fr) minmax(94px,.7fr);gap:5px;align-items:center;padding:1px 5px;border-bottom:1px solid #8882;font-size:12px}
+.dsm-semantic .group-row{display:grid;grid-template-columns:20px 22px minmax(68px,1fr) minmax(92px,1fr) 78px minmax(94px,.7fr);gap:5px;align-items:center;padding:1px 5px;border-bottom:1px solid #8882;font-size:12px}
 .dsm-semantic .group-row:last-child{border-bottom:0}
 .dsm-semantic .group-row.active{background:#69baff13;box-shadow:inset 3px 0 var(--group-color,#69baff)}
 .dsm-semantic .group-row input,.dsm-semantic .group-row select,.dsm-semantic .group-select{width:100%;max-width:none;height:23px;padding:2px 5px}
@@ -224,6 +224,7 @@ export function mount(node,widget,api,actions) {
 .dsm-semantic .group-head{font-size:11px;color:var(--descrip-text,#aeb3ba);font-weight:600;position:sticky;top:0;background:var(--comfy-menu-bg,#25262a);z-index:1;padding-top:3px;padding-bottom:3px}
 .dsm-semantic .group-select{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;background:transparent}
 .dsm-semantic .preset-select{text-overflow:ellipsis}
+.dsm-semantic .preset-select.custom{color:var(--descrip-text,#aeb3ba)}
 .dsm-semantic .preset-select.edited{color:#e6be78}
 .dsm-semantic .preset-item{border-bottom:1px solid #8882;padding:5px 0}
 .dsm-semantic .preset-item .row input{flex:1}
@@ -394,7 +395,8 @@ export function mount(node,widget,api,actions) {
     const more=element("optgroup",el,null,{label:"Actions"});
     for(const [v,label] of actions)element("option",more,label,{value:v,disabled:!!library.error&&v!=="manage"});
     el.value=value;
-    el.classList.toggle("edited",value==="current");
+    el.classList.toggle("edited",!!edited);
+    el.classList.toggle("custom",!active&&!edited);
     el.title=library.error||(edited?"The text differs from preset “"+edited.name+"”.":
       active?"Preset “"+active.name+"”":current.length?"This text is not saved as a preset.":"This group has no text in the prompt.");
     return state;

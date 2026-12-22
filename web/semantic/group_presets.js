@@ -175,7 +175,7 @@ export function groupPresetClient(api) {
     if(!response.ok||!Array.isArray(data?.presets))
       throw Object.assign(Error(data?.error||"Group presets are unavailable. Restart ComfyUI after updating this extension."),{status:response.status});
     // Responses can arrive out of order. Keep the newest library.
-    if(data.revision>=client.revision) {
+    if(data.revision>client.revision||client.error&&data.revision===client.revision) {
       client.presets=data.presets;client.revision=data.revision;client.error="";
       notify();
     }
@@ -183,7 +183,7 @@ export function groupPresetClient(api) {
   }
   client.refresh=async()=>{
     try{await request();}
-    catch(e){client.error=e.message;notify();}
+    catch(e){if(client.error!==e.message){client.error=e.message;notify();}}
   };
   const write=async(...args)=>{
     try{return await request(...args);}
@@ -193,6 +193,8 @@ export function groupPresetClient(api) {
   client.update=(preset,changes)=>write("/"+encodeURIComponent(preset.id),"PUT",{...changes,expected_revision:preset.revision});
   client.remove=preset=>write("/"+encodeURIComponent(preset.id),"DELETE",{expected_revision:preset.revision});
   clients.set(api,client);
+  // Another browser tab may have changed the library.
+  globalThis.window?.addEventListener?.("focus",()=>client.refresh());
   client.refresh();
   return client;
 }

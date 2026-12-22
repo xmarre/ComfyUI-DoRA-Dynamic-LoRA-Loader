@@ -17,6 +17,24 @@ A selected occurrence tracks its UTF-16 range. Click assignment uses comma bound
 
 First and all selectors use SLRD matching on the executed prompt. Template highlighting is provisional. External plain text carries no annotations. Internal clipboard data transfers fully contained annotations between selections of the same document when the groups still exist. The editor uses CodeMirror transactions for text, annotations and prompt policy. Workflow preferences and saved profile definitions are outside prompt undo.
 
+## Group presets
+
+Each row in the group table has a **Preset** list. It holds alternative texts for that group, such as a dark and a bright camera setup. The choices are:
+
+- A preset name replaces the group text in the prompt at once and assigns it to the group.
+- **None** removes the group text and one adjoining separator. The positions are kept, so the next preset returns to the same places.
+- **Save as new preset…** stores the current group text under a new name.
+- **Update** stores your changes in the preset. It appears after you edit the text of a loaded preset, which the list shows as *edited*.
+- **Manage presets…** opens Settings → Group presets. There you can write a preset without changing the prompt, rename, load or delete presets, and copy a preset from another group.
+
+Text that is not saved as a preset shows as *Custom text*. Replacing it needs confirmation. A switch is one undo step and is saved like any other prompt edit. Gain, stage and the other group settings do not change.
+
+A preset stores every assigned range of its group in order, with the occurrence mode. Fragments fill the group's positions in the same order. Surplus positions stay vacant, and surplus fragments follow the last position. A group without any position receives its text at the end of the prompt. Dynamic phrases have no position and are not part of a preset. If a range also belongs to another group, the preset records that membership by group name; the membership leaves the prompt with the text and returns with it.
+
+Presets belong to the ComfyUI user and to the group name. All characters, prompts, Text Boxes and workflows of that user share them. They are stored in `dora_state_manager/group-presets.json` in the user directory, separate from the character library, and are not part of a character export or a shared workflow. The prompt contains the full text, so a workflow does not need the preset library to run. Updating or deleting a preset does not change prompts that already contain its text. After renaming a group, use **Copy to** to bring its presets to the new name.
+
+An emptied group is left out of the counterfactual groups at execution. A switch that would leave counterfactual editing without any target is refused.
+
 ## Migration and profiles
 
 Before connecting the semantic links, select **Import nodes**. Select the encoder and guidance IDs if several exist. Review assignments, parameters and stages before accepting. A unique literal is anchored to its template spelling with the original occurrence mode. Ambiguous phrases and phrases introduced by expansions remain dynamic selectors. Review dynamic selectors after editing. Unknown group filters, overrides on implicit inline groups and externally driven control widgets require manual review. A failed import keeps the source nodes intact. Legacy text export loses exact occurrence positions. Keep the structured workflow for lossless replay.
@@ -33,10 +51,10 @@ The resolved inspector displays execution results from the connected encoder and
 
 ## Contract
 
-The box owns text and a sibling semantic_document v1 with id, groups, anchors, encoder and options. A group has id, name, color, enabled and overrides. An anchor has id, group, mode and a half-open UTF-16 range (from, to) or an unanchored phrase for first/all matching. The queue bridge maps boundaries to Unicode code points and creates separate typed selection and policy values before ComfyUI computes ancestor signatures. It excludes editor identities, colours and saved profiles. Managed semantic requests verify the selected user's exact acknowledged box content, independently of unrelated library revisions. Temporary policy trials project only guidance settings, never text or selectors. Local API requests supply a JSON semantic_snapshot with document and workflow. Replay the original graph, since frozen execution inputs represent the previous job.
+The box owns text and a sibling semantic_document v1 with id, groups, anchors, encoder and options. The optional group field preset names the last loaded preset, and the optional slots list records vacant group positions. Neither reaches execution. A group has id, name, color, enabled and overrides. An anchor has id, group, mode and a half-open UTF-16 range (from, to) or an unanchored phrase for first/all matching. The queue bridge maps boundaries to Unicode code points and creates separate typed selection and policy values before ComfyUI computes ancestor signatures. It excludes editor identities, colours and saved profiles. Managed semantic requests verify the selected user's exact acknowledged box content, independently of unrelated library revisions. Temporary policy trials project only guidance settings, never text or selectors. Local API requests supply a JSON semantic_snapshot with document and workflow. Replay the original graph, since frozen execution inputs represent the previous job.
 
-Rebuild the pinned editor bundle with npm ci and npm run build in tools/semantic-editor. Runtime loading uses local files only. Run the persistence tests with node --test tests/test_semantic_persistence.mjs. The browser test takes a saved /object_info JSON response, Playwright and optionally a CHROMIUM executable path.
+Rebuild the pinned editor bundle with npm ci and npm run build in tools/semantic-editor. Runtime loading uses local files only. Run the persistence tests with node --test tests/test_semantic_persistence.mjs tests/test_group_presets.mjs. The browser test takes a saved /object_info JSON response, Playwright and optionally a CHROMIUM executable path.
 
 ### Control Center views
 
-The Prompt view keeps the semantic group table, assignment controls, wildcard replacement and editable prompt together. Settings contains the active group details, guidance defaults, advanced controls and profiles. Inspect contains resolved execution information and legacy exports. Recovery and semantic-mode removal are in Options. Resize the node to give the prompt more room.
+The Prompt view keeps the semantic group table, group presets, assignment controls, wildcard replacement and editable prompt together. Settings contains the active group details, guidance defaults, advanced controls and profiles. Inspect contains resolved execution information and legacy exports. Recovery and semantic-mode removal are in Options. Resize the node to give the prompt more room.

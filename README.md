@@ -804,4 +804,4 @@ Cache reuse depends on ComfyUI's output cache retaining the result. Equivalent b
 
 ### Semantic prompt authoring
 
-The [State Text Box guide](docs/SEMANTIC_CENTER.md) covers automatic preset saves, semantic groups, wildcard replacement, migration, workflow profiles and recovery.
+The [State Text Box guide](docs/SEMANTIC_CENTER.md) covers automatic preset saves, semantic groups, switchable group presets, wildcard replacement, migration, workflow profiles and recovery.
