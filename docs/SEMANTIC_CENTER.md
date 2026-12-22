@@ -39,7 +39,7 @@ Assignments of other groups follow these rules, ignoring surrounding whitespace:
 
 If a surrounding assignment loses all its text, the vacant positions remember its identity, group and occurrence mode. The assignment is inactive until a covered position is filled. Restoring another covered position extends the same assignment. Deleting its group or invalidating all its positions discards this information. Undo can recover it.
 
-A preset switch checks each first/all selector against the resulting template before changing the document. Literal matching preserves whitespace and uses NFC, the encoder's case and word settings and the text inside inline weights. Wildcard references are checked by name. Expansion content, provenance and token alignment can only be verified at execution.
+A preset switch checks each first/all selector against the resulting template before changing the document. Literal matching preserves whitespace and uses NFC, the encoder's case and word settings and the text inside inline weights. Wildcard references are checked by name. If a dynamic phrase is absent from both templates and the same wildcard references remain in order, the editor flags it for verification after expansion. Expansion content, provenance and token alignment can only be verified at execution.
 
 Vacant positions are stored with a stamp of the prompt text. If a writer that does not know them changes the text, the editor drops them, says so, and adds the next preset at the end of the prompt.
 

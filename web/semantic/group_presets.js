@@ -256,6 +256,10 @@ function inlineText(text) {
   return clean;
 }
 
+export function wildcardReferences(text) {
+  return text.match(/__[\p{L}\p{N}_.+/*\\-]+?__/gu)??[];
+}
+
 export function resolvesPhrase(text,phrase,encoder={}) {
   // Wildcard keys are independent of literal case and word boundaries.
   // Only the executed expansion record can establish actual occurrences.
@@ -263,9 +267,7 @@ export function resolvesPhrase(text,phrase,encoder={}) {
   if(key) {
     const normalizeKey=s=>s.toLowerCase().replaceAll("\\","/");
     const wanted=normalizeKey(key[1]);
-    for(const match of text.matchAll(/__([\p{L}\p{N}_.+/*\\-]+?)__/gu))
-      if(normalizeKey(match[1])===wanted)return true;
-    return false;
+    return wildcardReferences(text).some(token=>normalizeKey(token.slice(2,-2))===wanted);
   }
   if(encoder.inline_weights)text=inlineText(text.normalize("NFC"));
   const insensitive=encoder.case_sensitive===false;

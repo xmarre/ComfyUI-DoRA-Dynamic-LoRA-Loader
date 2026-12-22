@@ -1,5 +1,5 @@
 import {editor,unit} from "./editor.js";
-import {captureGroup,groupPresetClient,presetState,resolvesPhrase,signature,swapGroup,textStamp} from "./group_presets.js";
+import {captureGroup,groupPresetClient,presetState,resolvesPhrase,signature,swapGroup,textStamp,wildcardReferences} from "./group_presets.js";
 
 const uid = () => crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(4)).join("-");
 const colors = ["#76c9ff","#f6b95b","#92dd9e","#ed82ae","#b7a3ff","#61daca"];
@@ -455,9 +455,20 @@ export function mount(node,widget,api,actions) {
       if(a.mode==="selected")return true;
       return resolvesPhrase(raw(t),a.phrase??raw(t.slice(a.from,a.to)),d.encoder);
     };
-    const valid=d.anchors.filter(a=>resolved(result.text,a));
+    // A selector may refer to expansion text that is absent from both
+    // templates. Defer only unchanged dynamic selectors with the same
+    // wildcard inputs. Never excuse the loss of a visible literal match.
+    const references=wildcardReferences(text);
+    const unchanged=references.length>0&&equal(references,wildcardReferences(result.text));
+    const deferred=new Set();
+    const valid=d.anchors.filter(a=>{
+      if(resolved(result.text,a))return true;
+      if(!unchanged||a.phrase==null||resolved(text,a))return false;
+      deferred.add(a.group);
+      return true;
+    });
     const alive=new Set(valid.map(a=>a.group));
-    const wasAlive=new Set(doc.anchors.filter(a=>resolved(text,a)).map(a=>a.group));
+    const wasAlive=new Set(doc.anchors.filter(a=>deferred.has(a.group)||resolved(text,a)).map(a=>a.group));
     if((d.encoder.counterfactual??"none")!=="none") {
       const names=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
       const usable=set=>d.groups.some(x=>set.has(x.id)&&(!names.length||names.includes(x.name)));
@@ -477,6 +488,8 @@ export function mount(node,widget,api,actions) {
     const count=(source,group)=>source.anchors.filter(a=>a.group===group).length;
     const shared=doc.groups.filter(x=>x.id!==id&&count(d,x.id)<count(doc,x.id)).map(x=>x.name);
     const notes=shared.length?["The replaced text was also assigned to "+shared.join(", ")+"."]:[];
+    if(deferred.size)notes.push("Check dynamic targets after wildcard expansion in "+
+      [...deferred].map(group=>documentGroup(group).name).join(", ")+".");
     const edited=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
     if((d.encoder.counterfactual??"none")!=="none"&&
         doc.groups.some(x=>edited.includes(x.name)&&wasAlive.has(x.id)&&!alive.has(x.id)))

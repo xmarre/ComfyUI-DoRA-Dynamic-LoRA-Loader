@@ -647,6 +647,25 @@ try {
   await camera.selectOption({label:"None"});
   assert.match(await page.locator(".message").first().textContent(),/ARRI.*no longer match/);
   assert.equal(await page.evaluate(()=>writes===dycfBefore),true);
+  // Unchanged wildcard output may supply a target absent from the template.
+  await page.evaluate(()=>{
+    const doc=structuredClone(node.__semantic);
+    doc.anchors=[{id:"c",group:"camera",mode:"selected",from:23,to:27},
+                 {id:"l",group:"lighting",mode:"all",phrase:"rain"}];
+    return center.load("portrait, __weather__, ARRI",doc,"Saved");
+  });
+  page.once("dialog",d=>d.accept());
+  await camera.selectOption({label:"None"});
+  assert.equal(await prompt(),"portrait, __weather__");
+  assert.match(await page.locator(".message").first().textContent(),/after wildcard expansion/);
+  await page.evaluate(()=>{
+    const doc=structuredClone(node.__semantic);
+    doc.anchors.push({id:"w",group:"camera",mode:"selected",from:10,to:21});
+    return center.load(widget.value,doc,"Saved");
+  });
+  await camera.selectOption({label:"None"});
+  assert.match(await page.locator(".message").first().textContent(),/rain.*no longer match/);
+  assert.equal(await page.evaluate(()=>widget.value),"portrait, __weather__");
   // Orphaned slots from a deleted group must heal on load rather than breaking the group UI.
   await page.evaluate(()=>center.load("portrait, soft light",{version:1,id:"orph",encoder:{},options:{},
     groups:[{id:"lighting",name:"lighting",color:"#f6b95b",enabled:true,overrides:{}}],
