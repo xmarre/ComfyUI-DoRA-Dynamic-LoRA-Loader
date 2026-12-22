@@ -35,6 +35,7 @@ try {
       if(!path.startsWith("/dora_dynamic_lora/group-presets"))return {json:async()=>schema};
       const body=options.body&&JSON.parse(options.body), id=path.split("/")[3];
       const preset=library.presets.find(p=>p.id===id);
+      if(options.method)await window.holdPresetWrites;
       const reply=(data,status=200)=>({ok:status<400,status,json:async()=>structuredClone(data)});
       if(!options.method)return reply(library);
       if(options.method==="POST")library.presets.push({id:"p"+library.revision,revision:1,...body});
@@ -427,7 +428,7 @@ try {
   assert.equal(await page.evaluate(()=>widget.value===original),true);
   // A new preset can be written without touching the prompt.
   await camera.selectOption("manage");
-  const panel=page.locator("details",{has:page.getByText("Group presets · camera",{exact:true})});
+  const panel=page.locator("details",{has:page.getByText("Text presets · camera",{exact:true})});
   await panel.getByRole("textbox",{name:"New preset name"}).fill("Bright");
   await panel.getByRole("textbox",{name:"New preset text"}).fill("high-key 😀, EI 200");
   await panel.getByRole("button",{name:"Create preset"}).click();
@@ -476,6 +477,79 @@ try {
   assert.match(await page.locator(".message").first().textContent(),/Counterfactual editing needs/);
   assert.equal(await shown(),"Bright");
   assert.equal(await page.evaluate(()=>writes),guarded);
+  // Emptying one of two counterfactual groups reports what remains.
+  await page.evaluate(()=>{const doc=structuredClone(node.__semantic);doc.encoder.counterfactual_groups="camera,lighting";
+    return center.load(widget.value,doc,"Saved");});
+  await camera.selectOption({label:"None"});
+  assert.match(await page.locator(".message").first().textContent(),/text only in lighting\./);
+  await click("Undo");
+  assert.equal(await shown(),"Bright");
+  // A save that finishes after another switch must not relabel the newer text.
+  await page.evaluate(()=>{window.holdPresetWrites=new Promise(r=>window.releasePresetWrites=r);});
+  page.once("dialog",d=>d.accept("Late"));
+  await camera.selectOption("save");
+  await camera.selectOption({label:"Dark"});
+  await page.evaluate(()=>{releasePresetWrites();window.holdPresetWrites=null;});
+  await page.waitForFunction(()=>presetLibrary.presets.some(p=>p.name==="Late")&&
+    [...document.querySelector('[aria-label="Preset for camera"]').options].some(o=>o.textContent==="Late"));
+  assert.equal(await shown(),"Dark");
+  assert.equal(await page.evaluate(()=>node.__semantic.groups[0].preset===presetLibrary.presets.find(p=>p.name==="Dark").id),true);
+  // A partial overlap is refused without a write. A shared phrase reports its other group.
+  const overlapped=await page.evaluate(async()=>{
+    window.beforeOverlap={text:widget.value,doc:structuredClone(node.__semantic)};
+    const doc=structuredClone(node.__semantic),first=doc.anchors.find(a=>a.group==="camera");
+    doc.anchors.push({id:"cut",group:"lighting",mode:"selected",from:first.from-3,to:first.from+4});
+    await center.load(widget.value,doc,"Saved");
+    return {writes,text:widget.value,doc};
+  });
+  await camera.selectOption({label:"Bright"});
+  assert.match(await page.locator(".message").first().textContent(),/partly overlaps the lighting assignment/);
+  assert.deepEqual(await page.evaluate(()=>({writes,text:widget.value,doc:node.__semantic})),overlapped);
+  assert.equal(await shown(),"Dark");
+  await page.evaluate(()=>{
+    const doc=structuredClone(beforeOverlap.doc),first=doc.anchors.find(a=>a.group==="camera");
+    doc.anchors.push({...first,id:"shared",group:"lighting"});
+    return center.load(beforeOverlap.text,doc,"Saved");
+  });
+  page.once("dialog",d=>d.accept());
+  await camera.selectOption({label:"Bright"});
+  assert.match(await page.locator(".message").first().textContent(),/also assigned to lighting/);
+  // A writer without slot support may change the text and keep the slots.
+  await camera.selectOption({label:"None"});
+  const slots=await page.evaluate(()=>node.__semantic.slots.length);
+  assert.ok(slots>0);
+  await page.evaluate(()=>{const doc=structuredClone(node.__semantic);doc.anchors=[];return center.load("Zz"+widget.value.slice(2),doc,"Saved");});
+  assert.match(await page.locator(".message").first().textContent(),/remembered positions .* were dropped/);
+  await camera.selectOption({label:"Bright"});
+  assert.equal(await page.evaluate(()=>widget.value.startsWith("Zz")&&widget.value.endsWith("end, hiXgh-key 😀, EI 200")),true);
+  await page.evaluate(()=>center.load(beforeOverlap.text,beforeOverlap.doc,"Saved"));
+  await camera.selectOption({label:"Bright"});
+  // Library changes from elsewhere keep a rename and a new preset that are being typed.
+  await camera.selectOption("manage");
+  const rename=panel.getByRole("textbox",{name:"Preset name",exact:true}).first();
+  assert.equal(await rename.inputValue(),"Bright");
+  await panel.getByRole("textbox",{name:"New preset text"}).fill("draft");
+  await rename.fill("Bright day");
+  await rename.evaluate(el=>el.setSelectionRange(2,4));
+  await page.evaluate(()=>{
+    presetLibrary.presets.push({id:"remote",revision:1,group:"camera",name:"A remote",fragments:presetLibrary.presets[0].fragments});
+    presetLibrary.presets.find(p=>p.name==="Bright").revision++;
+    presetLibrary.revision++;window.dispatchEvent(new Event("focus"));
+  });
+  await panel.locator(".preset-item").nth(4).waitFor();
+  const typing=()=>page.evaluate(()=>{const e=document.activeElement;return [e.value,e.selectionStart,e.selectionEnd];});
+  assert.deepEqual(await typing(),["Bright day",2,4]);
+  assert.deepEqual(await panel.getByRole("textbox",{name:"Preset name",exact:true}).evaluateAll(x=>x.map(e=>e.value)),
+    ["A remote","Bright day","Dark","Late"]);
+  assert.equal(await panel.getByRole("textbox",{name:"New preset text"}).inputValue(),"draft");
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(()=>presetLibrary.presets.some(p=>p.name==="Bright day"));
+  await page.evaluate(()=>{presetLibrary.presets.find(p=>p.name==="Bright day").name="Bright";
+    presetLibrary.presets=presetLibrary.presets.filter(p=>!["A remote","Late"].includes(p.name));
+    presetLibrary.revision++;window.dispatchEvent(new Event("focus"));});
+  await panel.locator(".preset-item").nth(3).waitFor({state:"detached"});
+  await click("Prompt");
+  await page.evaluate(()=>{window.guardedWrites=writes;});
   // Presets of another group can be copied. Deleting one keeps the prompt.
   await page.getByRole("combobox",{name:"Preset for lighting"}).selectOption("manage");
   await click("Copy to lighting");
@@ -486,7 +560,7 @@ try {
   await page.waitForFunction(()=>!presetLibrary.presets.some(p=>p.name==="Bright"&&p.group==="camera"));
   await click("Prompt");
   assert.equal(await shown(),"Custom text");
-  assert.equal(await page.evaluate(()=>writes),guarded);
+  assert.equal(await page.evaluate(()=>writes===guardedWrites),true);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||

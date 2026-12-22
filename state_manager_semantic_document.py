@@ -78,15 +78,16 @@ def semantic_positions(text, doc):
             if not text[positions[a]:positions[b]].strip():
                 raise ValueError("Empty semantic annotation")
     # Vacant preset positions are editor placement hints. They never reach
-    # execution, so an offset left behind by an older editor is tolerated.
+    # execution. slots_text identifies the text they belong to, and the editor
+    # drops them if another writer changed it, so their range is not an error.
     slots = doc.get("slots", [])
-    if not isinstance(slots, list):
+    if not isinstance(slots, list) or not isinstance(doc.get("slots_text", ""), str):
         raise ValueError("Malformed vacant preset positions")
     for slot in slots:
         if (not isinstance(slot, dict) or not isinstance(slot.get("group"), str) or slot["group"] not in ids
                 or type(slot.get("from")) is not int or slot["from"] < 0
                 or any(not isinstance(slot.get(key), str) for key in ("before", "after", "prev", "next"))
-                or not isinstance(slot.get("within", []), list)
-                or any(not isinstance(item, str) for item in slot.get("within", []))):
+                or any(not isinstance(slot.get(key, []), list) or any(not isinstance(item, str) for item in slot.get(key, []))
+                       for key in ("within", "across"))):
             raise ValueError("Malformed vacant preset position")
     return positions

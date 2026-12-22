@@ -6,9 +6,28 @@ const before = (text,i) => i>0 ? Array.from(text.slice(Math.max(0,i-2),i)).at(-1
 const after = (text,i) => i<text.length ? String.fromCodePoint(text.codePointAt(i)) : "";
 const byText = (a,b) => a.from-b.from || a.to-b.to;
 
-function occupied(doc,id) {
+function trimmed(text,a) {
+  const part=text.slice(a.from,a.to);
+  const from=a.from+part.length-part.trimStart().length;
+  return {...a,from,to:Math.max(from,a.to-part.length+part.trimEnd().length)};
+}
+
+// Surrounding whitespace carries no assignment. Without it, every other
+// annotation is outside, inside, around or partly across a group's own text.
+function normalize(text,source,id) {
+  const own=source.anchors.filter(a=>a.group===id&&ranged(a));
+  return source.anchors.map(a=>ranged(a)&&own.some(o=>a.from<o.to&&a.to>o.from)?trimmed(text,a):{...a});
+}
+
+function normalizeFragment(f) {
+  const {from:start,to:end}=trimmed(f.text,{from:0,to:f.text.length});
+  return {text:f.text.slice(start,end),marks:f.marks.map(m=>trimmed(f.text,m))
+    .filter(m=>m.from<m.to).map(m=>({...m,from:m.from-start,to:m.to-start}))};
+}
+
+function occupied(anchors,id) {
   const result=[];
-  for(const {from,to} of doc.anchors.filter(a=>a.group===id&&ranged(a)).sort(byText)) {
+  for(const {from,to} of anchors.filter(a=>a.group===id&&ranged(a)).sort(byText)) {
     const last=result.at(-1);
     if(last&&from<last.to)last.to=Math.max(last.to,to);
     else result.push({from,to});
@@ -18,15 +37,16 @@ function occupied(doc,id) {
 
 export function captureGroup(text,doc,id) {
   const names=new Map(doc.groups.map(g=>[g.id,g.name]));
-  return occupied(doc,id).map(({from,to})=>({text:text.slice(from,to),
-    marks:doc.anchors.filter(a=>ranged(a)&&a.from>=from&&a.to<=to).sort(byText)
+  const anchors=normalize(text,doc,id);
+  return occupied(anchors,id).map(({from,to})=>({text:text.slice(from,to),
+    marks:anchors.filter(a=>ranged(a)&&a.from>=from&&a.to<=to).sort(byText)
       .map(a=>({from:a.from-from,to:a.to-from,mode:a.mode,...(a.group===id?{}:{group:names.get(a.group)})}))}));
 }
 
 // Shared memberships only count for groups that exist in this prompt.
 function signature(fragments,doc,name) {
   const names=new Set(doc.groups.map(g=>g.name));
-  return JSON.stringify(fragments.map(f=>[f.text,[...new Set(f.marks
+  return JSON.stringify(fragments.map(normalizeFragment).map(f=>[f.text,[...new Set(f.marks
     .filter(m=>m.group==null||names.has(m.group))
     .map(m=>JSON.stringify([m.from,m.to,m.mode,m.group===name?"":m.group??""])))].sort()]));
 }
@@ -56,11 +76,23 @@ function join(fragments) {
 
 // Replace the text of one group. An empty fragment list removes it. Removed
 // ranges leave vacant slots, so a later preset returns to the same places.
+// Annotations of other groups inside the group text leave with it. Annotations
+// around it stay. A partial overlap has no faithful result and is refused.
 // Returns sequential text changes and the document that belongs to the result.
 export function swapGroup(text,source,id,fragments,presetId) {
   const names=new Map(source.groups.map(g=>[g.name,g.id]));
   const changes=[], placed=[];
-  let anchors=source.anchors.map(a=>({...a}));
+  let anchors=normalize(text,source,id);
+  const own=occupied(anchors,id);
+  for(const {from,to} of own) {
+    const cut=anchors.find(a=>ranged(a)&&a.group!==id&&a.from<to&&a.to>from&&
+      !(a.from>=from&&a.to<=to)&&!(a.from<=from&&a.to>=to));
+    if(!cut)continue;
+    const name=group=>source.groups.find(g=>g.id===group).name;
+    throw Error(`${name(id)} text “${text.slice(from,to)}” partly overlaps the ${name(cut.group)} assignment “${
+      text.slice(cut.from,cut.to)}”. Assign the same whole phrase to both groups, or remove one assignment, before switching presets.`);
+  }
+  fragments=fragments.map(normalizeFragment);
   const slots=(source.slots||[]).map(s=>({...s})).sort((a,b)=>a.from-b.from);
 
   function splice(from,to,insert,slot=null) {
@@ -94,9 +126,14 @@ export function swapGroup(text,source,id,fragments,presetId) {
     }
   }
   function vacate({from,to}) {
-    const within=anchors.filter(a=>ranged(a)&&a.from<=from&&a.to>=to&&(a.from<from||a.to>to)).map(a=>a.id);
-    // Never take a separator that belongs to another annotation.
-    const free=(a,b)=>!anchors.some(x=>ranged(x)&&x.from<b&&x.to>a&&!(x.from<=Math.min(a,from)&&x.to>=Math.max(b,to)));
+    const around=(low,high)=>anchors.filter(a=>ranged(a)&&a.from<=low&&a.to>=high&&(a.from<from||a.to>to)).map(a=>a.id);
+    // Never take a separator that belongs to another annotation, unless enough
+    // of that annotation remains around the group text.
+    const free=(a,b)=>{
+      const low=Math.min(a,from), high=Math.max(b,to);
+      return !anchors.some(x=>ranged(x)&&x.from<b&&x.to>a&&!(x.from<=low&&x.to>=high&&
+        (text.slice(x.from,low)+text.slice(high,x.to)).trim()));
+    };
     const left=text.slice(0,from).match(/[ \t]*,[ \t]*$/)?.[0]??"";
     const right=text.slice(to).match(/^[ \t]*,[ \t]*/)?.[0]??"";
     let start=from,end=to;
@@ -104,7 +141,10 @@ export function swapGroup(text,source,id,fragments,presetId) {
     else if(right&&free(to,to+right.length))end+=right.length;
     else if(/[ \t]/.test(before(text,from))&&/^($|[\s.;:!?)\]])/.test(text.slice(to))&&free(from-1,from))start--;
     const slot={group:id,from:start,before:text.slice(start,from),after:text.slice(to,end),prev:"",next:""};
+    // Annotations around the text, and those that also cover the separator.
+    const within=around(from,to), across=around(start,end);
     if(within.length)slot.within=within;
+    if(across.length)slot.across=across;
     const index=slots.filter(s=>s.from<=from).length;
     splice(start,end,"");
     slot.prev=before(text,start);slot.next=after(text,start);
@@ -124,12 +164,13 @@ export function swapGroup(text,source,id,fragments,presetId) {
     slots.splice(slots.indexOf(slot),1);
     const from=at+lead.length, to=from+fragment.text.length;
     for(const a of anchors)if(slot.within?.includes(a.id)&&ranged(a)&&a.from<=to+trail.length&&a.to>=at) {
-      a.from=Math.min(a.from,from);a.to=Math.max(a.to,to);
+      const all=slot.across?.includes(a.id);
+      a.from=Math.min(a.from,all?at:from);a.to=Math.max(a.to,all?to+trail.length:to);
     }
     mark(from,fragment);
   }
 
-  const regions=[...occupied(source,id),...slots.filter(s=>s.group===id)]
+  const regions=[...own,...slots.filter(s=>s.group===id)]
     .sort((a,b)=>a.from-b.from||("to" in a)-("to" in b));
   if(!regions.length&&fragments.length) {
     const slot={group:id,from:text.trimEnd().length,before:"",after:"",prev:null,next:null};
@@ -158,6 +199,14 @@ export function swapGroup(text,source,id,fragments,presetId) {
   if(slots.length)doc.slots=slots;
   else delete doc.slots;
   return {text,doc,changes};
+}
+
+// Identifies the text that vacant positions belong to. A writer that does not
+// know them can change the text and leave their offsets behind.
+export function textStamp(text) {
+  let hash=0x811c9dc5;
+  for(let i=0;i<text.length;i++)hash=Math.imul(hash^text.charCodeAt(i),0x01000193);
+  return text.length.toString(36)+"-"+(hash>>>0).toString(36);
 }
 
 // One library per page and API connection. Every open Text Box shows the same list.

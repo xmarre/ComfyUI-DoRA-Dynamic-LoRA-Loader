@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {captureGroup,groupPresetClient,presetState,swapGroup} from "../web/semantic/group_presets.js";
+import {captureGroup,groupPresetClient,presetState,swapGroup,textStamp} from "../web/semantic/group_presets.js";
 
 const group=(id,extra={})=>({id,name:id,color:"#112233",enabled:true,overrides:{},...extra});
 // "[camera:dark lens]" marks one assigned range. Nested marks share text.
@@ -65,6 +65,69 @@ test("switching presets and back restores exact text, ranges and shared membersh
         [{id:"p",group:"camera",name:"P",fragments:saved}]).active?.id,"p",template);
     }
   }
+});
+
+test("every overlap of two groups is preserved, restored or refused",()=>{
+  const text="ab, c d,e .", counts={outside:0,inside:0,around:0,refused:0};
+  const ranges=[];
+  for(let from=0;from<text.length;from++)for(let to=from+1;to<=text.length;to++)if(text.slice(from,to).trim())ranges.push([from,to]);
+  const trim=([from,to])=>{const part=text.slice(from,to);return [from+part.length-part.trimStart().length,to-part.length+part.trimEnd().length];};
+  const targets=(state,id)=>state.doc.anchors.filter(a=>a.group===id).map(a=>[a.from,a.to]);
+  for(const camera of ranges)for(const light of ranges) {
+    const doc={...parse("").doc,anchors:[["camera",camera],["light",light]].map(([group,[from,to]])=>({id:group,group,mode:"selected",from,to}))};
+    const start={text,doc}, [a,b]=trim(camera), touching=light[0]<camera[1]&&light[1]>camera[0], [c,d]=touching?trim(light):light;
+    const kind=d<=a||c>=b?"outside":c>=a&&d<=b?"inside":c<=a&&d>=b?"around":"refused";
+    counts[kind]++;
+    const label=JSON.stringify([text.slice(...camera),text.slice(...light),kind]);
+    const saved=captureGroup(text,doc,"camera");
+    for(const other of [[],whole("NEW"),[...whole("NEW"),...whole("TWO")]]) {
+      if(kind==="refused") {
+        const before=structuredClone(doc);
+        assert.throws(()=>swapGroup(text,doc,"camera",other,"o"),/partly overlaps/,label);
+        assert.deepEqual(doc,before);
+        continue;
+      }
+      const away=swap(start,"camera",other,"o"), rest=targets(away,"light").map(([x,y])=>away.text.slice(x,y));
+      if(kind==="outside")assert.deepEqual(rest,[text.slice(c,d)],label);
+      if(kind==="inside")assert.deepEqual(rest,[],label);
+      if(kind==="around"&&other.length)assert.deepEqual(rest,[text.slice(c,a)+other.map(f=>f.text).join(", ")+text.slice(b,d)],label);
+      if(kind==="around"&&!other.length)assert.equal(rest.length,1,label);
+      for(const back of [swap(away,"camera",saved,"p"),swap(swap(away,"camera",[]),"camera",saved,"p")]) {
+        assert.equal(back.text,text,label);
+        assert.deepEqual(targets(back,"camera"),[[a,b]],label);
+        assert.deepEqual(targets(back,"light"),[[c,d]],label);
+      }
+    }
+  }
+  assert.ok(Object.values(counts).every(n=>n>100),JSON.stringify(counts));
+});
+
+test("switching both groups of nested and shared text returns to the same targets",()=>{
+  for(const template of ["x, [light:soft [camera:lens] glow], y","x, [light:[camera:lens]], y","[light:[camera:lens], glow], [camera:dark]"]) {
+    const start=parse(template);
+    const save=(state,id)=>captureGroup(state.text,state.doc,id);
+    const camera=save(start,"camera");
+    // Light is saved while camera shows its alternative, then both return.
+    const alternative=swap(start,"camera",whole("bright"));
+    const light=save(alternative,"light");
+    if(light.length) {
+      let state=swap(alternative,"light",whole("sun"));
+      state=swap(state,"light",light);
+      state=swap(state,"camera",camera);
+      assert.deepEqual(shape(state),shape(start),template);
+    } else {
+      let state=swap(alternative,"light",whole("sun"));
+      state=swap(state,"light",[]);
+      state=swap(state,"camera",camera);
+      assert.deepEqual(shape(state).slice(0,2),shape(start),template);
+    }
+  }
+});
+
+test("a text stamp detects a change that keeps the length",()=>{
+  assert.equal(textStamp("dark 😀"),textStamp("dark 😀"));
+  assert.notEqual(textStamp("dark"),textStamp("park"));
+  assert.notEqual(textStamp(""),textStamp("\0"));
 });
 
 test("groups can be emptied and refilled in every order",()=>{
