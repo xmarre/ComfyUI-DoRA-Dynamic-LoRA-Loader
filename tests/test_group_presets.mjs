@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {captureGroup,groupPresetClient,presetState,swapGroup,textStamp} from "../web/semantic/group_presets.js";
+import {captureGroup,groupPresetClient,presetState,resolvesPhrase,swapGroup,textStamp} from "../web/semantic/group_presets.js";
 
 const group=(id,extra={})=>({id,name:id,color:"#112233",enabled:true,overrides:{},...extra});
 // "[camera:dark lens]" marks one assigned range. Nested marks share text.
@@ -253,4 +253,59 @@ test("edited linked preset stays linked to itself even when matching another pre
   const st=presetState("bright",doc,doc.groups[0],lib);
   assert.equal(st.active,null);
   assert.equal(st.edited?.id,"p_dark");
+});
+
+test("dormant enclosing identities survive fewer fragments, reload and independent edits",()=>{
+  const start=parse("X, [light:[skin:[camera:A], [camera:B]], [camera:C]], [other:Y]");
+  const saved=captureGroup(start.text,start.doc,"camera");
+  const outer=doc=>doc.anchors.filter(a=>["light","skin"].includes(a.group));
+  const empty=swap(start,"camera",[]);
+  assert.deepEqual(outer(empty.doc),[]);
+  const reload=JSON.parse(JSON.stringify(empty));
+  const changed=swap(reload,"other",whole("Z"));
+  const one=swap(changed,"camera",whole("N"));
+  assert.deepEqual(outer(one.doc).map(a=>one.text.slice(a.from,a.to)),["N","N"]);
+  const back=swap(swap(one,"camera",[]),"camera",saved);
+  assert.equal(back.text,start.text.replace("Y","Z"));
+  assert.deepEqual(outer(back.doc),outer(start.doc));
+  assert.equal(back.doc.slots,undefined);
+  assert.deepEqual(empty,reload);
+});
+
+test("shared enclosures recover from either end without taking external separators",()=>{
+  for(const left of ["","X, "])for(const right of ["",", Y"])
+    for(const first of ["camera","skin"])for(const restore of ["camera","skin"]) {
+      const start=parse(left+"[light:[other:[camera:A], [skin:B]]]"+right);
+      const other=id=>id==="camera"?"skin":"camera";
+      const cap=id=>captureGroup(start.text,start.doc,id);
+      const empty=swap(swap(start,first,[]),other(first),[]);
+      assert.equal(empty.doc.anchors.length,0,JSON.stringify([left,right,first,empty]));
+      const back=swap(swap(empty,restore,cap(restore)),other(restore),cap(other(restore)));
+      assert.deepEqual(shape(back),shape(start));
+      for(const a of start.doc.anchors.filter(a=>["light","other"].includes(a.group)))
+        assert.deepEqual(back.doc.anchors.find(x=>x.id===a.id),a);
+    }
+});
+
+test("first and all literal selectors follow NFC, Python casing and whole words",()=>{
+  for(const [text,phrase,expected,encoder] of [
+    ["cafe\u0301","café",true],["é","e",false],["x\u0301","x",true],
+    ["𐐀red","red",false],["red𐐀","red",false],["x𐐀","𐐀",false],
+    ["red_blue","red",false],["a²","a",false],["red2","red",true,{whole_word:false}],
+    ["red-blue","blue",true],["l'été","été",true],["(red)","\\(red\\)",true],
+    ["xA-A-A","A-A",true],["red   sky","red sky",false],["red\tsky","red\tsky",true],
+    ["(red:1.5@color) sky","red sky",true,{inline_weights:true}],
+    ["(red:1.5@color) sky","color",false,{inline_weights:true}],
+    ["red\\: sky","red: sky",true,{inline_weights:true}],
+    ["red"," red ",false],[".[]$",".[]$",true],["redder red red","red",true],
+    ["İ","i",true,{case_sensitive:false}],["ı","I",true,{case_sensitive:false}],
+    ["ſ","S",true,{case_sensitive:false}],["ß","ss",false,{case_sensitive:false}],
+    ["ﬅ","ﬆ",true,{case_sensitive:false}],["RED","red",false]
+  ])for(const occurrences of ["first","all"])
+    assert.equal(resolvesPhrase(text,phrase,{...encoder,occurrences}),expected,JSON.stringify([text,phrase]));
+});
+
+test("wildcard reference keys ignore literal case and path separators",()=>{
+  assert.equal(resolvesPhrase("x__Light/Soft__y","__light\\soft__"),true);
+  assert.equal(resolvesPhrase("__light/soft__","__light__"),false);
 });

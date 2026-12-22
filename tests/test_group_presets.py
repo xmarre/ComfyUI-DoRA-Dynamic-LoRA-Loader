@@ -124,7 +124,7 @@ def document(**extra):
         "anchors": [{"id": "a", "group": "light", "mode": "selected", "from": 0, "to": 3}], **extra}
 
 
-def test_vacant_positions_are_validated_but_never_projected(modules):
+def test_vacant_positions_are_opaque_to_execution(modules):
     slot = {"group": "camera", "from": 3, "before": ", ", "after": "", "prev": "n", "next": ""}
     plain = modules.bridge._semantic_projections("sun", document(), {})
     linked = document(slots=[slot, {**slot, "from": 99, "within": ["a"]}])
@@ -132,12 +132,47 @@ def test_vacant_positions_are_validated_but_never_projected(modules):
     assert modules.bridge._semantic_projections("sun", linked, {}) == plain
     for bad in ({**slot, "group": "x"}, {**slot, "from": -1}, {**slot, "from": True}, {**slot, "next": None},
                 {**slot, "within": [1]}, {**slot, "across": "a"}, "slot"):
-        with pytest.raises(ValueError, match="vacant"):
-            modules.semantic.semantic_positions("sun", document(slots=[bad]))
-    with pytest.raises(ValueError, match="vacant"):
-        modules.semantic.semantic_positions("sun", document(slots={}))
-    with pytest.raises(ValueError, match="vacant"):
-        modules.semantic.semantic_positions("sun", document(slots=[slot], slots_text=1))
+        assert modules.bridge._semantic_projections("sun", document(slots=[bad]), {}) == plain
+    assert modules.bridge._semantic_projections("sun", document(slots={}, slots_text=1), {}) == plain
+
+
+@pytest.mark.parametrize("managed", [True, False])
+def test_freeze_ignores_deleted_slot_but_validates_targets(modules, managed):
+    doc = document(slots=[{"group": "removed", "from": 9}], slots_text="stale")
+    box = dict(text="sun", role="positive", slot="default", semantic_document=doc)
+    owners = {"2": dict(role="positive", slot="default", snapshot=dict(payload={"text_boxes": [box]}))}
+
+    def freeze():
+        inputs = dict(text="sun", semantic_snapshot=json.dumps({"document": doc}))
+        if managed:
+            inputs["state_control"] = ["1", 7]
+            inputs.pop("semantic_snapshot")
+        output = dict(semantic_selection=["2", 1], semantic_policy=["2", 2])
+        graph = {"2": dict(class_type="State Manager Text Box", inputs=inputs),
+                 "3": dict(class_type="Encoder", inputs=output)}
+        modules.bridge._freeze_semantic_inputs(graph, owners if managed else {})
+        return output["semantic_selection"], output["semantic_policy"]
+
+    assert freeze() == modules.bridge._semantic_projections("sun", document(), {})
+    doc["anchors"][0]["group"] = "removed"
+    with pytest.raises(ValueError, match="unknown group"):
+        freeze()
+
+
+def test_failed_preset_replace_preserves_file(modules, tmp_path, monkeypatch):
+    path = tmp_path / "presets.json"
+    store = modules.presets.GroupPresetStore(str(path))
+    pid = store.create("camera", "Dark", [fragment("dark")])["preset_id"]
+    before = path.read_bytes()
+
+    def fail(*args):
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", fail)
+    with pytest.raises(OSError, match="replace failed"):
+        store.update(pid, 1, {"name": "Night"})
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
 
 
 @pytest.mark.parametrize("names,expected", [("camera, light", "light"), ("light", "light"), ("", ""), ("camera", "camera")])

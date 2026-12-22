@@ -37,7 +37,13 @@ Assignments of other groups follow these rules, ignoring surrounding whitespace:
 - An assignment around the replaced text stays and covers the new text. If the text is removed, the assignment covers what remains and returns to its original range when the text comes back.
 - An assignment that only partly overlaps the replaced text has no faithful result. The switch is refused and the prompt is unchanged. Assign the same whole phrase to both groups, or remove one assignment.
 
+If a surrounding assignment loses all its text, the vacant positions remember its identity, group and occurrence mode. The assignment is inactive until a covered position is filled. Restoring another covered position extends the same assignment. Deleting its group or invalidating all its positions discards this information. Undo can recover it.
+
+A preset switch checks each first/all selector against the resulting template before changing the document. Literal matching preserves whitespace and uses NFC, the encoder's case and word settings and the text inside inline weights. Wildcard references are checked by name. Expansion content, provenance and token alignment can only be verified at execution.
+
 Vacant positions are stored with a stamp of the prompt text. If a writer that does not know them changes the text, the editor drops them, says so, and adds the next preset at the end of the prompt.
+
+The editor ignores invalid positions and positions for deleted groups. The server preserves editor metadata in the acknowledged snapshot and excludes it from execution. Use one ComfyUI server process per writable preset library. Concurrent tabs on that server share revision checks.
 
 Presets belong to the ComfyUI user and to the group name. All characters, prompts, Text Boxes and workflows of that user share them. They are stored in `dora_state_manager/group-presets.json` in the user directory, separate from the character library, and are not part of a character export or a shared workflow. The prompt contains the full text, so a workflow does not need the preset library to run. Updating or deleting a preset does not change prompts that already contain its text. After renaming a group, use **Copy to** to bring its presets to the new name.
 

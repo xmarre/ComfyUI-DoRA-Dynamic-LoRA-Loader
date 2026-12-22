@@ -95,7 +95,7 @@ export function swapGroup(text,source,id,fragments,presetId) {
   }
   fragments=fragments.map(normalizeFragment);
   const slots=(source.slots||[]).map(s=>({...s})).sort((a,b)=>a.from-b.from);
-  const slotWithin=new Set(slots.filter(s=>s.group===id).flatMap(s=>s.within||[]));
+  const slotWithin=new Set(slots.flatMap(s=>s.within||[]));
   const surrounding=new Set(anchors.filter(a=>ranged(a)&&a.group!==id&&own.some(o=>a.from<o.to&&a.to>o.from)&&
     (!own.some(o=>a.from>=o.from&&a.to<=o.to)||slotWithin.has(a.id))).map(a=>a.id));
 
@@ -120,7 +120,10 @@ export function swapGroup(text,source,id,fragments,presetId) {
     });
   }
   function mark(from,fragment) {
-    const seen=new Set();
+    // A shortened enclosing range can also be present as a shared mark
+    // in the saved fragment. Keep its original identity exactly once.
+    const seen=new Set(anchors.filter(a=>surrounding.has(a.id)&&a.from>=from&&a.to<=from+fragment.text.length)
+      .map(a=>JSON.stringify([a.from-from,a.to-from,a.mode,a.group])));
     for(const m of fragment.marks) {
       const group=m.group==null?id:names.get(m.group);
       const key=JSON.stringify([m.from,m.to,m.mode,group]);
@@ -132,11 +135,11 @@ export function swapGroup(text,source,id,fragments,presetId) {
   function vacate({from,to}) {
     const around=(low,high)=>anchors.filter(a=>ranged(a)&&a.from<=low&&a.to>=high&&(a.from<from||a.to>to||surrounding.has(a.id))).map(a=>a.id);
     // Never take a separator that belongs to another annotation, unless enough
-    // of that annotation remains around the group text.
+    // of that annotation remains or another slot remembers its extent.
     const free=(a,b)=>{
       const low=Math.min(a,from), high=Math.max(b,to);
       return !anchors.some(x=>ranged(x)&&x.from<b&&x.to>a&&!(x.from<=low&&x.to>=high&&
-        (text.slice(x.from,low)+text.slice(high,x.to)).trim()));
+        ((text.slice(x.from,low)+text.slice(high,x.to)).trim()||slotWithin.has(x.id))));
     };
     const left=text.slice(0,from).match(/[ \t]*,[ \t]*$/)?.[0]??"";
     const right=text.slice(to).match(/^[ \t]*,[ \t]*/)?.[0]??"";
@@ -150,6 +153,12 @@ export function swapGroup(text,source,id,fragments,presetId) {
     if(within.length)slot.within=within;
     if(across.length)slot.across=across;
     const index=slots.filter(s=>s.from<=from).length;
+    // When the last covered fragment leaves, keep the identity on every
+    // participating slot. Either end can be filled first, even after reload.
+    const sleeping=anchors.filter(a=>within.includes(a.id)&&a.from>=start&&a.to<=end);
+    for(const {id,group,mode} of sleeping)for(const s of [...slots,slot]) {
+      if(s.within?.includes(id))s.dormant=[...(s.dormant||[]),{id,group,mode}];
+    }
     splice(start,end,"");
     slot.prev=before(text,start);slot.next=after(text,start);
     slots.splice(index,0,slot);
@@ -173,9 +182,22 @@ export function swapGroup(text,source,id,fragments,presetId) {
     splice(at,at,lead+fragment.text+trail,slot);
     slots.splice(slots.indexOf(slot),1);
     const from=at+lead.length, to=from+fragment.text.length;
-    if(!stale)for(const a of anchors)if(slot.within?.includes(a.id)&&ranged(a)&&a.from<=to+trail.length&&a.to>=at) {
+    if(!stale)for(const {id,group,mode} of slot.dormant||[]) {
+      if(!source.groups.some(g=>g.id===group)||anchors.some(a=>a.id===id))continue;
+      anchors.push({id,group,mode,from,to});
+      for(const s of slots)if(s.dormant) {
+        s.dormant=s.dormant.filter(a=>a.id!==id);
+        if(!s.dormant.length)delete s.dormant;
+      }
+    }
+    if(!stale)for(const a of anchors)if(slot.within?.includes(a.id)&&ranged(a)) {
+      // A neighbouring fill can supply the separator from the opposite side.
+      // Never extend a newly awakened range over an external separator.
+      if(slot.dormant?.some(m=>m.id===a.id))continue;
+      const gap=a.to<at?text.slice(a.to,at):text.slice(to+trail.length,a.from);
+      if(!/^[ \t]*,?[ \t]*$/.test(gap))continue;
       const all=slot.across?.includes(a.id);
-      a.from=Math.min(a.from,all?at:from);a.to=Math.max(a.to,all?to+trail.length:to);
+      a.from=Math.min(a.from,all&&slot.before?at:from);a.to=Math.max(a.to,all&&slot.after?to+trail.length:to);
     }
     mark(from,fragment);
   }
@@ -209,6 +231,52 @@ export function swapGroup(text,source,id,fragments,presetId) {
   if(slots.length)doc.slots=slots;
   else delete doc.slots;
   return {text,doc,changes};
+}
+
+// SLRD compares NFC text after Comfy's escaped-parenthesis round trip.
+// Python re.IGNORECASE also folds both Turkish I variants and the st ligatures.
+const literal=s=>s.replace(/\\([()])/g,"$1").normalize("NFC");
+const fold=s=>s.replace(/[İı]/g,"i").replace(/ﬅ/g,"ﬆ");
+// Project the body of valid inline weights. The execution parser owns gain
+// validation, expansion provenance and the treatment of protected spans.
+function inlineText(text) {
+  let clean="",start=-1,split=-1;
+  for(let i=0;i<text.length;i++) {
+    const c=text[i];
+    if(c==="\\"&&i+1<text.length&&"():".includes(text[i+1]))clean+=text[++i];
+    else if(c==="(") {start=clean.length;split=-1;}
+    else if(c===")"&&start>=0&&split>=start) {
+      clean=clean.slice(0,split);
+      start=split=-1;
+    } else {
+      if(c===":"&&start>=0)split=clean.length;
+      clean+=c;
+    }
+  }
+  return clean;
+}
+
+export function resolvesPhrase(text,phrase,encoder={}) {
+  // Wildcard keys are independent of literal case and word boundaries.
+  // Only the executed expansion record can establish actual occurrences.
+  const key=phrase.trim().match(/^__([\p{L}\p{N}_.+/*\\-]+?)__$/u);
+  if(key) {
+    const normalizeKey=s=>s.toLowerCase().replaceAll("\\","/");
+    const wanted=normalizeKey(key[1]);
+    for(const match of text.matchAll(/__([\p{L}\p{N}_.+/*\\-]+?)__/gu))
+      if(normalizeKey(match[1])===wanted)return true;
+    return false;
+  }
+  if(encoder.inline_weights)text=inlineText(text.normalize("NFC"));
+  const insensitive=encoder.case_sensitive===false;
+  const prepare=s=>insensitive?fold(literal(s)):literal(s);
+  const target=prepare(phrase);
+  const pattern=target.replace(/[.*+?^${}()|[\]\\]/g,"\\$&");
+  const whole=encoder.whole_word!==false;
+  // Include boundaries in the search so an overlapping later hit can win.
+  const left=whole&&wordChar(after(target,0))?"(?<![\\p{L}\\p{N}_])":"";
+  const right=whole&&wordChar(before(target,target.length))?"(?![\\p{L}\\p{N}_])":"";
+  return new RegExp(left+pattern+right,insensitive?"iu":"u").test(prepare(text));
 }
 
 // Identifies the text that vacant positions belong to. A writer that does not

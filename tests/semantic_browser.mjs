@@ -533,7 +533,10 @@ try {
   await rename.evaluate(el=>el.setSelectionRange(2,4));
   await page.evaluate(()=>{
     presetLibrary.presets.push({id:"remote",revision:1,group:"camera",name:"A remote",fragments:presetLibrary.presets[0].fragments});
-    presetLibrary.presets.find(p=>p.name==="Bright").revision++;
+    const bright=presetLibrary.presets.find(p=>p.name==="Bright");
+    window.oldFragments=bright.fragments;
+    bright.fragments=structuredClone(presetLibrary.presets[0].fragments);
+    bright.revision++;
     presetLibrary.revision++;window.dispatchEvent(new Event("focus"));
   });
   await panel.locator(".preset-item").nth(4).waitFor();
@@ -544,7 +547,9 @@ try {
   assert.equal(await panel.getByRole("textbox",{name:"New preset text"}).inputValue(),"draft");
   await page.keyboard.press("Enter");
   await page.waitForFunction(()=>presetLibrary.presets.some(p=>p.name==="Bright day"));
-  await page.evaluate(()=>{presetLibrary.presets.find(p=>p.name==="Bright day").name="Bright";
+  assert.equal(await page.evaluate(()=>presetLibrary.presets.find(p=>p.name==="Bright day").fragments[0].text),"ARRI dark");
+  await page.evaluate(()=>{const bright=presetLibrary.presets.find(p=>p.name==="Bright day");
+    bright.name="Bright";bright.fragments=oldFragments;bright.revision++;
     presetLibrary.presets=presetLibrary.presets.filter(p=>!["A remote","Late"].includes(p.name));
     presetLibrary.revision++;window.dispatchEvent(new Event("focus"));});
   await panel.locator(".preset-item").nth(3).waitFor({state:"detached"});
@@ -572,6 +577,29 @@ try {
   await camera.selectOption("save");
   await page.waitForFunction(()=>presetLibrary.presets.some(p=>p.name==="ZetaDark"));
   assert.equal(await shown(),"ZetaDark");
+  // An explicit switch to identical text also supersedes a pending link.
+  await page.evaluate(()=>{window.holdPresetWrites=new Promise(r=>window.releasePresetWrites=r);});
+  page.once("dialog",d=>d.accept("ZetaLate"));
+  await camera.selectOption("save");
+  await camera.selectOption({label:"Dark"});
+  await page.evaluate(()=>{releasePresetWrites();window.holdPresetWrites=null;});
+  await camera.locator("option",{hasText:"ZetaLate"}).waitFor({state:"attached"});
+  assert.equal(await shown(),"Dark");
+  // An enclosing target is dormant during removal, including after reload.
+  await page.evaluate(()=>center.load("X, ARRI dark, low-key, Y",{version:1,id:"multi",encoder:{},options:{},
+    groups:["camera","lighting"].map(name=>({id:name,name,color:"#ed82ae",enabled:true,overrides:{}})),
+    anchors:[{id:"a",group:"camera",mode:"selected",from:3,to:12},
+             {id:"b",group:"camera",mode:"selected",from:14,to:21},
+             {id:"l",group:"lighting",mode:"selected",from:3,to:21}]},"Saved"));
+  await camera.selectOption({label:"None"});
+  assert.equal(await prompt(),"X, Y");
+  assert.deepEqual(await covered("lighting"),[]);
+  await page.evaluate(()=>center.load(latest.text,structuredClone(latest.doc),"Saved"));
+  await camera.selectOption({label:"Dark"});
+  assert.deepEqual(await covered("lighting"),["ARRI dark, low-key"]);
+  await click("Undo");assert.deepEqual(await covered("lighting"),[]);
+  await click("Redo");assert.deepEqual(await covered("lighting"),["ARRI dark, low-key"]);
+  assert.equal(await page.evaluate(()=>node.__semantic.anchors.find(a=>a.group==="lighting").id),"l");
   // Typing next to an emptied group slot must invalidate it rather than splitting a word.
   await page.evaluate(()=>center.load("portrait, ARRI",{version:1,id:"split",encoder:{},options:{},
     groups:[{id:"camera",name:"camera",color:"#ed82ae",enabled:true,overrides:{}}],
@@ -608,6 +636,16 @@ try {
   await camera.selectOption({label:"None"});
   assert.match(await page.locator(".message").first().textContent(),/Counterfactual editing needs/);
   assert.equal(await page.evaluate(()=>widget.value),"portrait, ARRI dark");
+  assert.equal(await page.evaluate(()=>writes===dycfBefore),true);
+  // A second valid selector cannot hide a missing dynamic phrase.
+  await page.evaluate(()=>{
+    const doc=structuredClone(node.__semantic);
+    doc.encoder={};
+    doc.anchors.push({id:"l2",group:"lighting",mode:"first",phrase:"portrait"});
+    return center.load(widget.value,doc,"Saved");
+  });
+  await camera.selectOption({label:"None"});
+  assert.match(await page.locator(".message").first().textContent(),/ARRI.*no longer match/);
   assert.equal(await page.evaluate(()=>writes===dycfBefore),true);
   // Orphaned slots from a deleted group must heal on load rather than breaking the group UI.
   await page.evaluate(()=>center.load("portrait, soft light",{version:1,id:"orph",encoder:{},options:{},
