@@ -411,8 +411,6 @@ export function mount(node,widget,api,actions) {
   }
   function loadPreset(id,preset) {
     const g=documentGroup(id), state=presetState(text,doc,g,library.presets);
-    if(state.current.length&&!state.active&&!confirm((preset?"Replace":"Remove")+" the "+g.name+
-        " text? It is not saved as a preset. Undo restores it."))return false;
     const result=swapGroup(text,doc,id,preset?.fragments??[],preset?.id);
     const d=result.doc;
     const alive=new Set(d.anchors.map(a=>a.group));
@@ -424,6 +422,8 @@ export function mount(node,widget,api,actions) {
         throw Error("Counterfactual editing needs the "+g.name+" text. Choose another counterfactual group or disable counterfactual editing first.");
     }
     validate(d,result.text);
+    if(state.current.length&&!state.active&&!confirm((preset?"Replace":"Remove")+" the "+g.name+
+        " text? It is not saved as a preset. Undo restores it."))return false;
     const count=(source,group)=>source.anchors.filter(a=>a.group===group).length;
     const shared=doc.groups.filter(x=>x.id!==id&&count(d,x.id)<count(doc,x.id)).map(x=>x.name);
     const notes=shared.length?["The replaced text was also assigned to "+shared.join(", ")+"."]:[];

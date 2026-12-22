@@ -127,11 +127,13 @@ def test_vacant_positions_are_validated_but_never_projected(modules):
     linked["groups"][0]["preset"] = "preset-id"
     assert modules.bridge._semantic_projections("sun", linked, {}) == plain
     for bad in ({**slot, "group": "x"}, {**slot, "from": -1}, {**slot, "from": True}, {**slot, "next": None},
-                {**slot, "within": [1]}, "slot"):
+                {**slot, "within": [1]}, {**slot, "across": "a"}, "slot"):
         with pytest.raises(ValueError, match="vacant"):
             modules.semantic.semantic_positions("sun", document(slots=[bad]))
     with pytest.raises(ValueError, match="vacant"):
         modules.semantic.semantic_positions("sun", document(slots={}))
+    with pytest.raises(ValueError, match="vacant"):
+        modules.semantic.semantic_positions("sun", document(slots=[slot], slots_text=1))
 
 
 @pytest.mark.parametrize("names,expected", [("camera, light", "light"), ("light", "light"), ("", ""), ("camera", "camera")])
