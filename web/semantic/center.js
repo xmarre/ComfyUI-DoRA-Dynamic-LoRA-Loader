@@ -1,4 +1,5 @@
 import {editor,unit} from "./editor.js";
+import {captureGroup,groupPresetClient,presetState,swapGroup} from "./group_presets.js";
 
 const uid = () => crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(4)).join("-");
 const colors = ["#76c9ff","#f6b95b","#92dd9e","#ed82ae","#b7a3ff","#61daca"];
@@ -33,6 +34,7 @@ function validate(doc,text) {
         !/^#[a-fA-F0-9]{6}$/.test(g.color) || typeof g.enabled!=="boolean" ||
         !g.overrides || typeof g.overrides!=="object" || Array.isArray(g.overrides))
       throw Error("Invalid semantic group. Use unique names and identities.");
+    if(g.preset!==undefined&&typeof g.preset!=="string")throw Error(g.name+": invalid preset reference.");
     names.add(g.name);ids.add(g.id);
     for(const [key,value] of Object.entries(g.overrides)) {
       if(key in overrideRanges) {
@@ -62,6 +64,10 @@ function validate(doc,text) {
         throw Error("Invalid UTF-16 annotation boundary.");
     }
   }
+  if(doc.slots!==undefined&&(!Array.isArray(doc.slots)||doc.slots.some(s=>!s||!ids.has(s.group)||
+      !Number.isInteger(s.from)||s.from<0||["before","after","prev","next"].some(k=>typeof s[k]!=="string")||
+      s.within!==undefined&&(!Array.isArray(s.within)||s.within.some(x=>typeof x!=="string")))))
+    throw Error("Invalid vacant preset position.");
 }
 
 // CodeMirror edits LF coordinates. Preserve a uniform original line separator
@@ -81,6 +87,10 @@ export function editorCoordinates(text,doc) {
     if(!map.has(a.from)||!map.has(a.to))throw Error("Annotation splits a line separator.");
     a.from=map.get(a.from);a.to=map.get(a.to);
   }
+  // Vacant positions are placement hints. Drop one that no longer fits the text.
+  if(internal.slots)internal.slots=internal.slots.filter(s=>map.has(s.from)&&
+    !(/[\uD800-\uDBFF]/.test(text[s.from-1])&&/[\uDC00-\uDFFF]/.test(text[s.from])))
+    .map(s=>({...s,from:map.get(s.from)}));
   return {text:normalized,doc:internal,separator};
 }
 export function persistedCoordinates(text,doc,separator) {
@@ -89,6 +99,7 @@ export function persistedCoordinates(text,doc,separator) {
     const offsets=new Uint32Array(text.length+1);
     for(let i=0;i<text.length;i++)offsets[i+1]=offsets[i]+(text[i]==="\n"?separator.length:1);
     for(const a of result.anchors)if(!("phrase" in a)){a.from=offsets[a.from];a.to=offsets[a.to];}
+    for(const s of result.slots||[])s.from=offsets[s.from];
   }
   return {text:text.replaceAll("\n",separator),doc:result};
 }
@@ -204,7 +215,7 @@ export function mount(node,widget,api,actions) {
 .dsm-semantic .group-area{display:flex;flex-direction:column;flex:0 1 auto;min-height:84px;max-height:50%;gap:3px}
 .dsm-semantic .group-area>.row{flex-shrink:0;margin:0}
 .dsm-semantic .group-table{flex:1 1 auto;min-height:0;max-height:264px;overflow:auto;border:1px solid #8884;border-radius:6px}
-.dsm-semantic .group-row{display:grid;grid-template-columns:20px 22px minmax(68px,1fr) minmax(60px,.46fr) minmax(100px,.8fr);gap:5px;align-items:center;padding:1px 5px;border-bottom:1px solid #8882;font-size:12px}
+.dsm-semantic .group-row{display:grid;grid-template-columns:20px 22px minmax(68px,1fr) minmax(92px,1fr) minmax(56px,.4fr) minmax(94px,.7fr);gap:5px;align-items:center;padding:1px 5px;border-bottom:1px solid #8882;font-size:12px}
 .dsm-semantic .group-row:last-child{border-bottom:0}
 .dsm-semantic .group-row.active{background:#69baff13;box-shadow:inset 3px 0 var(--group-color,#69baff)}
 .dsm-semantic .group-row input,.dsm-semantic .group-row select,.dsm-semantic .group-select{width:100%;max-width:none;height:23px;padding:2px 5px}
@@ -212,6 +223,12 @@ export function mount(node,widget,api,actions) {
 .dsm-semantic .group-row input[type=color]{width:21px;height:21px;padding:1px;cursor:pointer}
 .dsm-semantic .group-head{font-size:11px;color:var(--descrip-text,#aeb3ba);font-weight:600;position:sticky;top:0;background:var(--comfy-menu-bg,#25262a);z-index:1;padding-top:3px;padding-bottom:3px}
 .dsm-semantic .group-select{text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer;background:transparent}
+.dsm-semantic .preset-select{text-overflow:ellipsis}
+.dsm-semantic .preset-select.edited{color:#e6be78}
+.dsm-semantic .preset-item{border-bottom:1px solid #8882;padding:5px 0}
+.dsm-semantic .preset-item .row input{flex:1}
+.dsm-semantic .preset-text{font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:64px;overflow:auto;color:var(--descrip-text,#aeb3ba);user-select:text}
+.dsm-semantic textarea{display:block;width:100%;min-height:64px;resize:vertical;background:var(--comfy-input-bg,#36383b);color:inherit;border:1px solid #8885;border-radius:5px;padding:5px 7px;font:inherit}
 .dsm-semantic .assignment-bar,.dsm-semantic .wildcard-bar{flex-shrink:0;margin:0;padding:0}
 .dsm-semantic .assignment-hint{font-size:12px;color:var(--descrip-text,#aeb3ba);min-height:16px;flex-shrink:0}
 .dsm-semantic .prompt{flex:1 1 220px;min-height:180px;overflow:auto;border:1px solid #8885;border-radius:6px;background:var(--comfy-input-bg,#18191b)}
@@ -287,6 +304,8 @@ export function mount(node,widget,api,actions) {
   let doc,text,cm,active,assigning=false,mode="selected",schema,invalid=false,serial=0;
   let separator="\n",rawText="",rawDoc=null,trial=null,trialKind=null,previousTrial=null;
   let trialLabel,trialControls,assignmentHint,groupHeading,showPage,editModeButton;
+  const library=groupPresetClient(api);
+  let presetPanel, presetRows=new Map(), presetDraft={name:"",text:""};
   let table,advanced,global,report,preview,inspector,modeButton,assignSelectionButton,resolved;
   let revision=0, latestJob=null, profileKey="", refreshProfileAvailability=null;
   const jobs=new Map();
@@ -345,7 +364,144 @@ export function mount(node,widget,api,actions) {
       }
     }
     if (preview.parentElement.open) preview.textContent=syntax(displayed(),text);
+    syncPresets();
   }
+  const documentGroup=id=>doc.groups.find(g=>g.id===id);
+  function syncPresets() {
+    for(const [id,row] of presetRows) {
+      const g=documentGroup(id);
+      if(g)drawPresetSelect(row,g);
+    }
+  }
+  function drawPresetSelect(el,g) {
+    const state=presetState(text,doc,g,library.presets), {own,current,active,edited}=state;
+    const linked=active??edited;
+    const items=[];
+    if(edited)items.push(["current",edited.name+" · edited"]);
+    else if(current.length&&!active)items.push(["current","Custom text"]);
+    items.push(["none","None"]);
+    for(const p of linked&&!own.includes(linked)?[linked,...own]:own)
+      items.push(["preset:"+p.id,p.name+(p.group===g.name?"":" ("+p.group+")")]);
+    const actions=[];
+    if(current.length)actions.push(["save","Save as new preset…"]);
+    if(edited)actions.push(["update","Update “"+edited.name+"”"]);
+    actions.push(["manage","Manage presets…"]);
+    const value=active?"preset:"+active.id:current.length?"current":"none";
+    const key=JSON.stringify([items,actions,value,library.error]);
+    if(el.dataset.key===key){el.value=value;return state;}
+    el.dataset.key=key;el.replaceChildren();
+    for(const [v,label] of items)element("option",el,label,{value:v});
+    const more=element("optgroup",el,null,{label:"Actions"});
+    for(const [v,label] of actions)element("option",more,label,{value:v,disabled:!!library.error&&v!=="manage"});
+    el.value=value;
+    el.classList.toggle("edited",value==="current");
+    el.title=library.error||(edited?"The text differs from preset “"+edited.name+"”.":
+      active?"Preset “"+active.name+"”":current.length?"This text is not saved as a preset.":"This group has no text in the prompt.");
+    return state;
+  }
+  function loadPreset(id,preset) {
+    const g=documentGroup(id), state=presetState(text,doc,g,library.presets);
+    if(state.current.length&&!state.active&&!confirm((preset?"Replace":"Remove")+" the "+g.name+
+        " text? It is not saved as a preset. Undo restores it."))return false;
+    const result=swapGroup(text,doc,id,preset?.fragments??[],preset?.id);
+    const d=result.doc;
+    const alive=new Set(d.anchors.map(a=>a.group));
+    const wasAlive=new Set(doc.anchors.map(a=>a.group));
+    if((d.encoder.counterfactual??"none")!=="none") {
+      const names=(d.encoder.counterfactual_groups||"").split(",").map(n=>n.trim()).filter(Boolean);
+      const usable=set=>d.groups.some(x=>set.has(x.id)&&(!names.length||names.includes(x.name)));
+      if(usable(wasAlive)&&!usable(alive))
+        throw Error("Counterfactual editing needs the "+g.name+" text. Choose another counterfactual group or disable counterfactual editing first.");
+    }
+    validate(d,result.text);
+    cm.apply(result.changes,d);
+    return true;
+  }
+  const linkPreset=(id,preset)=>{
+    if(trial||documentGroup(id)?.preset===preset)return;
+    cm.set({...doc,groups:doc.groups.map(g=>g.id===id?{...g,preset}:g)});
+  };
+  async function savePreset(id) {
+    const g=documentGroup(id), fragments=captureGroup(text,doc,id), ticket=serial;
+    if(!fragments.length)throw Error("Assign prompt text to "+g.name+" first.");
+    const name=window.prompt("Name the new "+g.name+" preset","");
+    if(name===null)return;
+    const created=await library.create(g.name,name.trim(),fragments);
+    if(ticket===serial&&documentGroup(id))linkPreset(id,created);
+  }
+  async function updatePreset(id) {
+    const g=documentGroup(id), {edited,current}=presetState(text,doc,g,library.presets);
+    if(!edited||!current.length)return;
+    if(!confirm("Replace preset “"+edited.name+"” with the current "+g.name+" text? Prompts that already contain the old text keep it."))return;
+    await library.update(edited,{fragments:current});
+  }
+  function managePresets(id) {
+    active=id;setAssignment(false);drawGroups();
+    showPage("Settings");presetPanel.parentElement.open=true;
+    presetPanel.parentElement.scrollIntoView({block:"nearest"});
+    library.refresh();
+  }
+  async function choosePreset(el,id) {
+    const value=el.value;
+    try {
+      if(value==="none")loadPreset(id,null);
+      else if(value.startsWith("preset:")) {
+        const preset=library.presets.find(p=>"preset:"+p.id===value);
+        if(!preset)throw Error("This group preset no longer exists.");
+        loadPreset(id,preset);
+      } else if(value==="save")await savePreset(id);
+      else if(value==="update")await updatePreset(id);
+      else if(value==="manage")managePresets(id);
+    } finally {syncPresets();}
+  }
+  function drawPresetPanel() {
+    presetPanel.replaceChildren();
+    const g=doc.groups.find(x=>x.id===active);
+    presetPanel.parentElement.firstChild.textContent="Group presets"+(g?" · "+g.name:"");
+    if(library.error) {
+      element("div",presetPanel,library.error,{className:"message"});
+      button(presetPanel,"Retry",()=>library.refresh());
+    }
+    if(!g) {
+      element("small",presetPanel,"Select a group in the Prompt view to manage its presets.");
+      return;
+    }
+    const {own}=presetState(text,doc,g,library.presets);
+    if(!own.length&&!library.error)element("small",presetPanel,"No presets for "+g.name+". Save the current group text or write a new preset.");
+    for(const p of own) {
+      const item=element("div",presetPanel,null,{className:"preset-item"}),r=row(item);
+      input(r,"text",p.name,async v=>{await library.update(p,{name:v.trim()});},{ariaLabel:"Preset name"});
+      button(r,"Load",()=>{if(loadPreset(g.id,p))showPage("Prompt");});
+      button(r,"Delete",async()=>{
+        if(confirm("Delete preset “"+p.name+"”? Text in existing prompts is unchanged."))await library.remove(p);
+      });
+      element("div",item,p.fragments.map(f=>f.text).join("\n"),{className:"preset-text"});
+    }
+    const create=element("div",presetPanel,null,{className:"preset-item"}),r=row(create);
+    const name=element("input",r,null,{type:"text",placeholder:"New preset name",ariaLabel:"New preset name",value:presetDraft.name});
+    const body=element("textarea",create,null,{placeholder:"Preset text",ariaLabel:"New preset text",value:presetDraft.text});
+    name.oninput=()=>presetDraft.name=name.value;
+    body.oninput=()=>presetDraft.text=body.value;
+    button(r,"Create preset",async()=>{
+      const value=body.value.replace(/\r\n?/g,"\n").trim();
+      if(!value)throw Error("Enter the preset text.");
+      await library.create(g.name,name.value.trim(),[{text:value,marks:[{from:0,to:value.length,mode:"selected"}]}]);
+      presetDraft={name:"",text:""};
+      drawPresetPanel();
+    });
+    const others=library.presets.filter(p=>p.group!==g.name)
+      .sort((a,b)=>a.group.localeCompare(b.group)||a.name.localeCompare(b.name));
+    if(others.length) {
+      const copy=row(presetPanel);
+      const list=element("select",copy,null,{ariaLabel:"Presets of other groups",style:"flex:1"});
+      for(const p of others)element("option",list,p.group+" / "+p.name,{value:p.id});
+      button(copy,"Copy to "+g.name,async()=>{
+        const p=others.find(x=>x.id===list.value);
+        await library.create(g.name,p.name,p.fragments);
+      });
+    }
+  }
+  const unsubscribe=library.subscribe(()=>{if(cm&&doc){syncPresets();drawPresetPanel();}});
   function assign(point,alt) {
     if ((!assigning && !alt)||!get()) return;
     let {from,to}=cm.selection();
@@ -362,7 +518,7 @@ export function mount(node,widget,api,actions) {
   }
   function drawGroups() {
     const doc=displayed(), options=effective(schema[1],doc.options);
-    table.replaceChildren();advanced.replaceChildren();
+    table.replaceChildren();advanced.replaceChildren();presetRows=new Map();
     if (!get()) {active=undefined;setAssignment(false);}
     if(modeButton)modeButton.disabled=!get();
     if(assignSelectionButton)assignSelectionButton.disabled=!get();
@@ -373,7 +529,7 @@ export function mount(node,widget,api,actions) {
     }
     const signed=options.mode==="independent_residual" && options.residual_parameterization==="signed_coefficient";
     const heading=element("div",table,null,{className:"group-row group-head"});
-    for(const text of ["On","","Group",signed?"Coeff.":"Gain / str.","Stage"])element("span",heading,text);
+    for(const text of ["On","","Group","Preset",signed?"Coeff.":"Gain / str.","Stage"])element("span",heading,text);
     if(!doc.groups.length){
       const empty=element("div",table,null,{style:"padding:10px;font-size:12px"});
       element("div",empty,rawDoc?"Create a group or import the targets from your existing semantic nodes.":
@@ -393,6 +549,9 @@ export function mount(node,widget,api,actions) {
       const groupButton=button(r,g.name+" · "+count,()=>toggleGroup(g.id),g.id===active?"Deselect "+g.name+" and return to Edit mode":"Assign to "+g.name+" · "+count+" targets");
       groupButton.classList.add("group-select");groupButton.style.color=g.color;
       groupButton.setAttribute("aria-pressed",String(g.id===active));
+      const preset=element("select",r,null,{className:"preset-select",ariaLabel:"Preset for "+g.name});
+      preset.onchange=safe(()=>choosePreset(preset,g.id));
+      drawPresetSelect(preset,documentGroup(g.id));presetRows.set(g.id,preset);
       const kind=signed?"coefficient":o.strength!=null?"strength":"gain";
       const def=signed?options.residual_coefficient:kind==="strength"?options.strength:
         options.strength?2**options.strength:options.gain;
@@ -409,6 +568,7 @@ export function mount(node,widget,api,actions) {
       stage.title=o.stage==null?"Inherited: "+stageName(options.stage_scope):"Group stage: "+stageName(o.stage);
       r.onclick=e=>{if(e.target===r)toggleGroup(g.id);};
     }
+    if(cm)drawPresetPanel();
     const g=get();
     if (!g) {
       element("small",advanced,"Select a group in the Prompt view to edit its details.");
@@ -450,6 +610,7 @@ export function mount(node,widget,api,actions) {
       if((d.encoder.counterfactual??"none")!=="none" && prior.length && !remaining.length)
         throw Error("Choose another counterfactual group or disable counterfactual editing before deleting this group.");
       d.groups=d.groups.filter(y=>y!==x);d.anchors=d.anchors.filter(a=>a.group!==x.id);
+      if(d.slots)d.slots=d.slots.filter(s=>s.group!==x.id);
       d.encoder.counterfactual_groups=remaining.join(",");
     }));
     const list=section(advanced,"Assignments · "+g.name);
@@ -568,6 +729,7 @@ export function mount(node,widget,api,actions) {
     table=element("div",groups,null,{className:"group-table"});
     advanced=section(settingsPage,"Active group · overrides and assignments");
     advanced.parentElement.ontoggle=()=>{if(advanced.parentElement.open && doc)drawGroups();};
+    presetPanel=section(settingsPage,"Group presets");
     const tools=row(editorPage);tools.classList.add("assignment-bar");
     editModeButton=button(tools,"Edit",()=>{setAssignment(false);drawGroups();},"Edit prompt text normally");
     modeButton=button(tools,"Assign",()=>{setAssignment(true);drawGroups();},"Click anywhere in a comma-separated phrase to toggle it, or drag to select a narrower range");
@@ -775,6 +937,7 @@ export function mount(node,widget,api,actions) {
             throw Error("Annotation splits a line separator. Export the document before removing semantics.");
           a.from=map(a.from);a.to=map(a.to);
         }
+        for(const s of copy.slots||[])s.from=map(s.from);
         const normalized=rawText.replace(/\r\n?/g,"\n");
         await load(normalized,copy,"Unsaved changes",true);
       });
@@ -882,7 +1045,7 @@ export function mount(node,widget,api,actions) {
   }
   return {load,status:show,receipt,invalid:()=>invalid||!!(doc&&rawText!==widget.value),
     ensureLinked(){if(!editorActive&&semanticLinked())return load(widget.value,null,status.textContent);},
-    destroy(){serial++;revision++;jobs.clear();latestJob=null;cm?.destroy();cm=null;node.__semanticTrial=null;root.remove();
+    destroy(){unsubscribe();serial++;revision++;jobs.clear();latestJob=null;cm?.destroy();cm=null;node.__semanticTrial=null;root.remove();
       widget.type=originalType;widget.hidden=false;
       if(node.widgets?.includes(dom)) {
         if(typeof node.removeWidget==="function")node.removeWidget(dom);

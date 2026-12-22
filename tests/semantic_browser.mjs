@@ -30,7 +30,20 @@ try {
   await page.evaluate(async schema=>{
     const {mount}=await import("/center.js");
     const api=new EventTarget();
-    api.fetchApi=async()=>({json:async()=>schema});
+    const library=window.presetLibrary={version:1,revision:0,presets:[]};
+    api.fetchApi=async(path,options={})=>{
+      if(!path.startsWith("/dora_dynamic_lora/group-presets"))return {json:async()=>schema};
+      const body=options.body&&JSON.parse(options.body), id=path.split("/")[3];
+      const preset=library.presets.find(p=>p.id===id);
+      const reply=(data,status=200)=>({ok:status<400,status,json:async()=>structuredClone(data)});
+      if(!options.method)return reply(library);
+      if(options.method==="POST")library.presets.push({id:"p"+library.revision,revision:1,...body});
+      else if(preset?.revision!==body.expected_revision)return reply({error:"Preset changed elsewhere."},409);
+      else if(options.method==="DELETE")library.presets.splice(library.presets.indexOf(preset),1);
+      else {const {expected_revision,...changes}=body;Object.assign(preset,changes,{revision:preset.revision+1});}
+      library.revision++;
+      return reply({...library,preset_id:options.method==="POST"?library.presets.at(-1).id:id});
+    };
     const node={properties:{},outputs:[{links:[]},{links:[]},{links:[]}],addDOMWidget(n,t,root,options){
       root.style.width="640px";root.style.height="600px";document.body.append(root);window.layout=options;return {};
     }};
@@ -386,6 +399,94 @@ try {
   assert.equal(await page.evaluate(()=>writes),importWrites+1);
   assert.equal(await page.evaluate(()=>node.__semantic.groups[0].name),"color");
   assert.equal(await page.evaluate(()=>node.__semantic.options.gain),2);
+  // Group presets: save, switch in place, remove, restore, undo and protect unsaved text.
+  await page.evaluate(async()=>{
+    const text="portrait, ARRI dark, low-key, soft light, red\r\nend";
+    const at=(id,group,phrase)=>({id,group,mode:"selected",from:text.indexOf(phrase),to:text.indexOf(phrase)+phrase.length});
+    await center.load(text,{version:1,id:"presets",groups:["camera","lighting"].map((name,i)=>
+      ({id:name,name,color:["#ed82ae","#f6b95b"][i],enabled:true,overrides:{}})),
+      anchors:[at("c1","camera","ARRI dark"),at("c2","camera","low-key"),at("l","lighting","soft light")],encoder:{},options:{}},"Saved");
+    window.original=text;
+  });
+  const camera=page.getByRole("combobox",{name:"Preset for camera"});
+  const shown=()=>camera.evaluate(el=>el.selectedOptions[0].textContent);
+  const prompt=()=>page.evaluate(()=>latest.text);
+  const covered=group=>page.evaluate(group=>node.__semantic.anchors.filter(a=>a.group===group)
+    .map(a=>widget.value.slice(a.from,a.to)),group);
+  const presetWrites=await page.evaluate(()=>writes);
+  assert.equal(await shown(),"Custom text");
+  // Unsaved group text needs confirmation. Cancelling changes nothing.
+  page.once("dialog",d=>{assert.match(d.message(),/not saved as a preset/);d.dismiss();});
+  await camera.selectOption({label:"None"});
+  assert.equal(await shown(),"Custom text");
+  assert.equal(await page.evaluate(()=>writes),presetWrites);
+  page.once("dialog",d=>d.accept("Dark"));
+  await camera.selectOption("save");
+  await page.waitForFunction(()=>node.__semantic.groups[0].preset);
+  assert.equal(await shown(),"Dark");
+  assert.equal(await page.evaluate(()=>widget.value===original),true);
+  // A new preset can be written without touching the prompt.
+  await camera.selectOption("manage");
+  const panel=page.locator("details",{has:page.getByText("Group presets · camera",{exact:true})});
+  await panel.getByRole("textbox",{name:"New preset name"}).fill("Bright");
+  await panel.getByRole("textbox",{name:"New preset text"}).fill("high-key 😀, EI 200");
+  await panel.getByRole("button",{name:"Create preset"}).click();
+  await page.waitForFunction(()=>presetLibrary.presets.length===2);
+  assert.equal(await panel.getByRole("textbox",{name:"New preset text"}).inputValue(),"");
+  assert.equal(await page.evaluate(()=>widget.value===original),true);
+  await click("Prompt");
+  const beforeSwitchWrites=await page.evaluate(()=>writes);
+  await camera.selectOption({label:"Bright"});
+  assert.equal(await prompt(),"portrait, high-key 😀, EI 200, soft light, red\r\nend");
+  assert.deepEqual(await covered("camera"),["high-key 😀, EI 200"]);
+  assert.deepEqual(await covered("lighting"),["soft light"]);
+  assert.equal(await page.evaluate(()=>writes),beforeSwitchWrites+1);
+  await camera.selectOption({label:"None"});
+  assert.equal(await prompt(),"portrait, soft light, red\r\nend");
+  assert.deepEqual(await covered("camera"),[]);
+  assert.equal(await shown(),"None");
+  // The vacant position follows edits, a reload and a line separator.
+  await content.focus();await page.keyboard.press("Control+Home");await page.keyboard.insertText("a ");
+  await page.evaluate(()=>center.load(latest.text,structuredClone(latest.doc),"Saved"));
+  await camera.selectOption({label:"Dark"});
+  assert.equal(await prompt(),"a "+await page.evaluate(()=>original));
+  assert.deepEqual(await covered("camera"),["ARRI dark","low-key"]);
+  assert.equal(await shown(),"Dark");
+  // One switch is one undo step, for text, ranges and the selected preset.
+  await camera.selectOption({label:"Bright"});await click("Undo");
+  assert.deepEqual(await covered("camera"),["ARRI dark","low-key"]);
+  assert.equal(await shown(),"Dark");
+  await click("Redo");assert.equal(await shown(),"Bright");
+  // Typing inside the preset marks it as edited, and Update stores the edit.
+  await content.focus();await page.keyboard.press("Control+Home");
+  for(let i=0;i<"a portrait, hi".length;i++)await page.keyboard.press("ArrowRight");
+  await page.keyboard.insertText("X");
+  assert.equal(await shown(),"Bright · edited");
+  page.once("dialog",d=>d.dismiss());await camera.selectOption({label:"Dark"});
+  assert.equal(await shown(),"Bright · edited");
+  page.once("dialog",d=>d.accept());await camera.selectOption("update");
+  await page.waitForFunction(()=>presetLibrary.presets[1].revision===2);
+  await page.waitForFunction(()=>document.querySelector('[aria-label="Preset for camera"]').selectedOptions[0].textContent==="Bright");
+  assert.equal(await page.evaluate(()=>presetLibrary.presets[1].fragments[0].text),"hiXgh-key 😀, EI 200");
+  // A preset switch cannot leave counterfactual editing without its target.
+  await page.evaluate(()=>center.load(widget.value,{...structuredClone(node.__semantic),
+    encoder:{counterfactual:"remove",counterfactual_groups:"camera"}},"Saved"));
+  const guarded=await page.evaluate(()=>writes);
+  await camera.selectOption({label:"None"});
+  assert.match(await page.locator(".message").first().textContent(),/Counterfactual editing needs/);
+  assert.equal(await shown(),"Bright");
+  assert.equal(await page.evaluate(()=>writes),guarded);
+  // Presets of another group can be copied. Deleting one keeps the prompt.
+  await page.getByRole("combobox",{name:"Preset for lighting"}).selectOption("manage");
+  await click("Copy to lighting");
+  await page.waitForFunction(()=>presetLibrary.presets.some(p=>p.group==="lighting"));
+  await click("Prompt");await camera.selectOption("manage");
+  page.once("dialog",d=>d.accept());
+  await panel.locator(".preset-item").first().getByRole("button",{name:"Delete"}).click();
+  await page.waitForFunction(()=>!presetLibrary.presets.some(p=>p.name==="Bright"&&p.group==="camera"));
+  await click("Prompt");
+  assert.equal(await shown(),"Custom text");
+  assert.equal(await page.evaluate(()=>writes),guarded);
   const perf=await page.evaluate(async()=>{
     const {editor,unit}=await import("/editor.js");
     if(JSON.stringify(unit("red hair",3))!==JSON.stringify([0,3]) ||

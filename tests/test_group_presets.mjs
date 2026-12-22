@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {captureGroup,groupPresetClient,presetState,swapGroup} from "../web/semantic/group_presets.js";
+
+const group=(id,extra={})=>({id,name:id,color:"#112233",enabled:true,overrides:{},...extra});
+// "[camera:dark lens]" marks one assigned range. Nested marks share text.
+function parse(template) {
+  let text="";
+  const anchors=[],open=[];
+  for(let i=0;i<template.length;) {
+    const m=template.slice(i).match(/^\[(\w+):/);
+    if(m){open.push({group:m[1],from:text.length});i+=m[0].length;}
+    else if(template[i]==="]"){const a=open.pop();anchors.push({id:"a"+anchors.length,mode:"selected",...a,to:text.length});i++;}
+    else text+=template[i++];
+  }
+  const names=[...new Set(["camera","light","skin",...anchors.map(a=>a.group)])];
+  return {text,doc:{version:1,id:"d",groups:names.map(n=>group(n)),anchors,encoder:{},options:{}}};
+}
+const shape=({text,doc})=>[text,doc.anchors.map(a=>[a.group,a.mode,a.from??a.phrase,a.to]).sort((a,b)=>JSON.stringify(a)<JSON.stringify(b)?-1:1)];
+const whole=text=>[{text,marks:[{from:0,to:text.length,mode:"selected"}]}];
+function swap(state,id,fragments,preset) {
+  const next=swapGroup(state.text,state.doc,id,fragments,preset);
+  // The sequential changes must reproduce the returned text.
+  let text=state.text;
+  for(const c of next.changes)text=text.slice(0,c.from)+c.insert+text.slice(c.to);
+  assert.equal(text,next.text);
+  for(const a of next.doc.anchors)if(a.phrase==null)assert.ok(a.from>=0&&a.from<a.to&&a.to<=next.text.length);
+  let last=0;
+  for(const s of next.doc.slots||[]){assert.ok(s.from>=last&&s.from<=next.text.length);last=s.from;}
+  return next;
+}
+
+test("removing group text also removes one separator",()=>{
+  for(const [template,expected] of [
+    ["[camera:A], B, C","B, C"],["X, [camera:A], Y","X, Y"],["X, [camera:A]","X"],["[camera:A]",""],
+    ["X, [camera:A], [camera:B], Y","X, Y"],["[camera:A], [camera:B]",""],["X,[camera:A],Y","X,Y"],
+    ["X, [camera:A].","X."],["a woman with [camera:blue eyes] standing","a woman with standing"],
+    ["([camera:A]:1.2), B","(:1.2), B"],["one\n[camera:,A, B]\n,\ntwo","one\n\n,\ntwo"],
+    ["暗い[camera:照明]で","暗いで"],
+  ]) assert.equal(swap(parse(template),"camera",[]).text,expected,template);
+});
+
+test("a separator inside another annotation is kept",()=>{
+  const start=parse("[camera:A][light:, soft], B");
+  const empty=swap(start,"camera",[]);
+  assert.equal(empty.text,", soft, B");
+  assert.deepEqual(empty.doc.anchors.map(a=>[a.from,a.to]),[[0,6]]);
+});
+
+test("switching presets and back restores exact text, ranges and shared memberships",()=>{
+  for(const template of [
+    "[camera:A], B, [camera:C], D, [camera:E]","one\n[camera:,ARRI, dark]\n,\ntwo","X, [light:[camera:A]], Y",
+    "[light:dark, [camera:lens]], Y","[light:[camera:lens], dark], Y","[camera:one [camera:two]], x","a [camera:b] c [camera:d]e",
+    "\n, [camera:A], Y","[camera:A],\n[camera:B],\n[camera:C]","😀[camera:A😀]😀","[camera:A] , B","暗い[camera:照明]で",
+  ]) {
+    const start=parse(template), saved=captureGroup(start.text,start.doc,"camera");
+    for(const other of [[],whole("bright"),[...whole("p"),...whole("q")],["1","2","3","4","5"].flatMap(whole)]) {
+      const away=swap(start,"camera",other,"other");
+      assert.deepEqual(captureGroup(away.text,away.doc,"camera").map(f=>f.text),other.map(f=>f.text),template);
+      const back=swap(swap(away,"camera",[]),"camera",saved,"p");
+      if(other.length<=saved.length)assert.deepEqual(shape(back),shape(start),template+" via "+other.length);
+      const direct=swap(away,"camera",saved,"p");
+      if(other.length<=saved.length)assert.deepEqual(shape(direct),shape(start),template);
+      assert.equal(presetState(direct.text,direct.doc,{...group("camera"),preset:"p"},
+        [{id:"p",group:"camera",name:"P",fragments:saved}]).active?.id,"p",template);
+    }
+  }
+});
+
+test("groups can be emptied and refilled in every order",()=>{
+  const permute=x=>x.length<2?[x]:x.flatMap((v,i)=>permute(x.toSpliced(i,1)).map(r=>[v,...r]));
+  const ids=["camera","light","skin"];
+  for(const template of ["[camera:A], [light:B], [skin:C]","[camera:A], [light:B], [camera:D], [skin:C], z","x, [skin:C], [light:B], [camera:A], [light:E]"]) {
+    const start=parse(template), saved=Object.fromEntries(ids.map(id=>[id,captureGroup(start.text,start.doc,id)]));
+    for(const out of permute(ids))for(const back of permute(ids)) {
+      let state=start;
+      for(const id of out)state=swap(state,id,[]);
+      for(const id of back)state=swap(state,id,saved[id]);
+      assert.deepEqual(shape(state),shape(start),template+out+back);
+      assert.equal(state.doc.slots,undefined);
+    }
+  }
+});
+
+test("random preset switches preserve unrelated text, selectors and list syntax",()=>{
+  let seed=7;
+  const random=n=>(seed=(seed*1103515245+12345)&0x7fffffff)%n;
+  const ids=["camera","light","skin"];
+  for(let run=0;run<300;run++) {
+    const items=Array.from({length:3+random(7)},(_,i)=>{const id=ids[random(4)];return id?`[${id}:${id}${i}]`:"plain"+i;});
+    let state=parse(items.join(", "));
+    state.doc.anchors.push({id:"dynamic",group:"camera",mode:"all",phrase:"plain"});
+    const plain=items.filter(x=>x.startsWith("plain"));
+    for(let step=0;step<8;step++) {
+      const id=ids[random(3)], count=random(4);
+      state=swap(state,id,Array.from({length:count},(_,i)=>whole(id+step+"_"+i)[0]));
+      const parts=state.text?state.text.split(", "):[];
+      assert.ok(parts.every(p=>/^\w+$/.test(p)),state.text);
+      assert.deepEqual(parts.filter(p=>p.startsWith("plain")),plain);
+      assert.equal(captureGroup(state.text,state.doc,id).length,count);
+      for(const a of state.doc.anchors)if(!a.phrase)assert.ok(state.text.slice(a.from,a.to).startsWith(a.group));
+      assert.ok(state.doc.anchors.some(a=>a.id==="dynamic"));
+    }
+  }
+});
+
+test("a group without text appends its preset",()=>{
+  assert.equal(swap(parse("red hair"),"camera",whole("bright")).text,"red hair, bright");
+  assert.equal(swap(parse("red hair, \n"),"camera",whole("bright")).text,"red hair, bright \n");
+  assert.equal(swap(parse("A portrait."),"camera",whole("bright")).text,"A portrait. bright");
+  assert.equal(swap(parse(""),"camera",whole("bright")).text,"bright");
+});
+
+test("preset state distinguishes active, edited, custom and shared text",()=>{
+  const {text,doc}=parse("[light:[camera:dark]], x");
+  const saved={id:"p",group:"camera",name:"Dark",fragments:captureGroup(text,doc,"camera")};
+  const camera=group("camera",{preset:"p"});
+  assert.deepEqual(saved.fragments[0].marks.map(m=>m.group),[undefined,"light"]);
+  assert.equal(presetState(text,doc,camera,[saved]).active,saved);
+  assert.equal(presetState(text,doc,group("camera"),[saved]).active,saved);
+  const changed="park"+text.slice(4);
+  assert.equal(presetState(changed,doc,camera,[saved]).edited,saved);
+  const custom=presetState(changed,doc,group("camera"),[saved]);
+  assert.equal(custom.active,null);assert.equal(custom.edited,null);
+  // A membership of a group that this prompt does not have is ignored.
+  const alone=parse("[camera:dark]");
+  alone.doc.groups=[camera];
+  assert.equal(presetState(alone.text,alone.doc,camera,[saved]).active,saved);
+  assert.equal(swapGroup("",{...alone.doc,anchors:[]},"camera",saved.fragments,"p").doc.anchors.length,1);
+});
+
+test("the library client keeps the newest response and refreshes after a conflict",async()=>{
+  const queue=[],calls=[];
+  const api={fetchApi:(path,options)=>{calls.push([options.method||"GET",path]);return new Promise(r=>queue.push(r));}};
+  const reply=(data,status=200)=>queue.shift()({ok:status<400,status,json:async()=>data});
+  const settle=()=>new Promise(r=>setImmediate(r));
+  const client=groupPresetClient(api);
+  assert.equal(groupPresetClient(api),client);
+  reply({presets:[],revision:1});await settle();
+  assert.equal(client.error,"");
+  const a=client.create("g","a",[]),b=client.create("g","b",[]);
+  queue.reverse();
+  reply({presets:["a","b"],revision:3,preset_id:"b"});await b;
+  reply({presets:["a"],revision:2,preset_id:"a"});assert.equal(await a,"a");
+  assert.deepEqual(client.presets,["a","b"]);
+  const failed=assert.rejects(client.update({id:"x/y",revision:1},{name:"n"}),/changed/);
+  reply({error:"changed"},409);await settle();
+  reply({presets:["c"],revision:4});await failed;
+  assert.deepEqual(client.presets,["c"]);
+  assert.deepEqual(calls.at(-2),["PUT","/dora_dynamic_lora/group-presets/x%2Fy"]);
+  const missing=client.refresh();
+  reply(null,404);await missing;
+  assert.match(client.error,/Restart ComfyUI/);
+  assert.deepEqual(client.presets,["c"]);
+});

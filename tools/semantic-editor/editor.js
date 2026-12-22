@@ -1,4 +1,4 @@
-import {EditorState, StateField, StateEffect, Transaction} from "@codemirror/state";
+import {ChangeSet, EditorState, StateField, StateEffect, Transaction} from "@codemirror/state";
 import {EditorView, Decoration, keymap} from "@codemirror/view";
 import {history, historyKeymap, defaultKeymap, invertedEffects, undo, redo, isolateHistory} from "@codemirror/commands";
 
@@ -62,7 +62,8 @@ function remap(doc, tr) {
     const from = tr.changes.mapPos(a.from,1), to = tr.changes.mapPos(a.to,extend?1:-1);
     if (from < to) anchors.push({...a,from,to});
   }
-  return {...doc,anchors};
+  if (!doc.slots) return {...doc,anchors};
+  return {...doc,anchors,slots:doc.slots.map(s=>({...s,from:tr.changes.mapPos(s.from,-1)}))};
 }
 
 function marks(state, doc) {
@@ -198,6 +199,10 @@ export function editor(parent,text,initial,change,assign) {
   return {
     selection:()=>view.state.selection.main,
     set:doc=>view.dispatch({effects:replace.of(doc),annotations:isolateHistory.of("full")}),
+    // Sequential text changes and their document form one undo step.
+    apply:(changes,doc)=>view.dispatch({
+      changes:changes.reduce((set,c)=>set.compose(ChangeSet.of(c,set.newLength)),ChangeSet.empty(view.state.doc.length)),
+      effects:replace.of(doc),annotations:isolateHistory.of("full")}),
     insert:(from,to,insert)=>view.dispatch({changes:{from,to,insert},annotations:Transaction.userEvent.of("input.replace")}),
     undo:()=>undo(view), redo:()=>redo(view), destroy:()=>view.destroy()
   };

@@ -5,6 +5,7 @@ import logging
 import re
 from typing import Any, Callable, Dict, Optional
 
+from .state_manager_group_presets import GroupPresetConflict, GroupPresetStore, group_preset_path
 from .state_manager_store import (
     InvalidStateLibrary,
     StateLibraryRevisionConflict,
@@ -123,6 +124,8 @@ def register_routes(
                 {"error": str(exc), "code": "revision_conflict", "snapshot": exc.current},
                 status=409,
             )
+        if isinstance(exc, GroupPresetConflict):
+            return web.json_response({"error": str(exc), "code": "preset_conflict"}, status=409)
         if isinstance(exc, StatePresetNotFound):
             return web.json_response({"error": str(exc) or "State Manager preset not found."}, status=404)
         if isinstance(exc, KeyError):
@@ -131,6 +134,39 @@ def register_routes(
             return web.json_response({"error": str(exc)}, status=400)
         LOGGER.exception("State Manager library API failed.")
         return web.json_response({"error": "Unable to update the State Manager library."}, status=500)
+
+    async def group_preset_response(request, action):
+        try:
+            user_manager = getattr(prompt_server.instance, "user_manager", None)
+            user_id = user_manager.get_request_user_id(request) if user_manager is not None else "default"
+            store = GroupPresetStore(group_preset_path(folder_paths_module, user_id))
+            payload = {}
+            if request.method != "GET":
+                payload = await request.json()
+                if not isinstance(payload, dict):
+                    raise InvalidStateLibrary("The group preset request is malformed.")
+            return web.json_response(await asyncio.to_thread(action, store, payload))
+        except Exception as exc:
+            return error_response(exc)
+
+    @routes.get("/dora_dynamic_lora/group-presets")
+    async def state_manager_list_group_presets(request):
+        return await group_preset_response(request, lambda store, _payload: store.snapshot())
+
+    @routes.post("/dora_dynamic_lora/group-presets")
+    async def state_manager_create_group_preset(request):
+        return await group_preset_response(request, lambda store, payload: store.create(
+            payload.get("group"), payload.get("name"), payload.get("fragments")))
+
+    @routes.put("/dora_dynamic_lora/group-presets/{preset_id}")
+    async def state_manager_update_group_preset(request):
+        return await group_preset_response(request, lambda store, payload: store.update(
+            request.match_info["preset_id"], payload.get("expected_revision"), payload))
+
+    @routes.delete("/dora_dynamic_lora/group-presets/{preset_id}")
+    async def state_manager_delete_group_preset(request):
+        return await group_preset_response(request, lambda store, payload: store.delete(
+            request.match_info["preset_id"], payload.get("expected_revision")))
 
     @routes.get("/dora_dynamic_lora/state-library")
     async def state_manager_list_library(request):
