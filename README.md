@@ -23,6 +23,8 @@ This implementation was reworked for the unified DoRA + standard LoRA path in th
 
 The loader includes an optional **Runtime bypass LoRA (low VRAM)** mode for supported standard LoRA and plain LoKr adapters.
 
+Each runtime binding owns its strength and device-converted weight references. Reusing an adapter object across slots or model selections preserves independent multipliers.
+
 The word **bypass** refers to bypassing **weight materialization**, not bypassing or weakening the LoRA effect. For a normal additive LoRA, the regular merged path evaluates a layer with `W + ΔW`, while the runtime path keeps `W` untouched and evaluates the equivalent low-rank contribution during the forward pass:
 
 ```text

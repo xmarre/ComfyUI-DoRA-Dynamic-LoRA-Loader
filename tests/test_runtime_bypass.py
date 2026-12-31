@@ -430,3 +430,30 @@ def test_load_loras_fails_closed_if_captured_adapters_cannot_be_injected(dora_mo
 def test_runtime_module_uses_comfy_bypass_primitive(dora_modules):
     _, runtime = dora_modules
     assert hasattr(runtime.comfy.weight_adapter, "BypassForwardHook")
+
+
+@torch.inference_mode()
+def test_reused_adapter_has_independent_strengths_and_source_weights(dora_modules):
+    _, runtime = dora_modules
+    model = torch.nn.Module()
+    model.layer = torch.nn.Linear(2, 2, bias=False)
+    adapter = make_adapter(runtime.comfy.weight_adapter, [[1.0], [2.0]], [[1.0, 0.0]])
+    source = adapter.weights
+    x = torch.eye(2)
+    base = model.layer(x)
+    delta = F.linear(F.linear(x, source[1]), source[0])
+
+    def build(strengths):
+        items = [dict(key="layer.weight", adapter=adapter, strength=s) for s in strengths]
+        return runtime._make_stacked_injection(model, items)[0][0]
+
+    first = build([0.75, -0.25])
+    other = build([1.5])
+    for injection, strength in [(first, 0.5), (other, 1.5), (first, 0.5)]:
+        injection.inject(None)
+        try:
+            torch.testing.assert_close(model.layer(x), base + strength * delta)
+        finally:
+            injection.eject(None)
+        torch.testing.assert_close(model.layer(x), base)
+        assert adapter.weights is source

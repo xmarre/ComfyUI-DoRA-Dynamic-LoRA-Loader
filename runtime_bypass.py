@@ -271,9 +271,11 @@ def _make_stacked_injection(
                 f"Runtime bypass target {weight_key!r} resolved to {type(module).__name__}, which has no weight attribute."
             )
         for item in items:
+            # Core stores the multiplier and device-converted weights on the adapter.
+            # Keep each binding independent while sharing the source tensors.
             hook = comfy.weight_adapter.BypassForwardHook(
                 module,
-                item["adapter"],
+                copy.copy(item["adapter"]),
                 multiplier=float(item["strength"]),
             )
             hooks.append(hook)
