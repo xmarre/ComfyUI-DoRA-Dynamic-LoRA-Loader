@@ -1,3 +1,7 @@
+## Unreleased
+
+- Isolate runtime adapter metadata per hook so repeated bindings retain independent strengths and leave source weights unchanged.
+
 # DoRA Dynamic LoRA Loader v1.1.0
 
 This feature release consolidates the Auto-strength redesign, State Manager seed ownership and execution-cache fixes, and bounded report rendering. Existing workflows and persistent libraries remain supported, with the seed-output migration described below.
